@@ -2,6 +2,7 @@
 #include "pcg/common.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +26,17 @@ constexpr double kPi = 3.14159265358979323846;
 // -----------------------------------------------------------------------------
 // Dynamic library loaders (zero -dev apt package dependency)
 // -----------------------------------------------------------------------------
+
+struct FlacFrameHeader {
+    uint32_t blocksize;
+    uint32_t sample_rate;
+    uint32_t channels;
+    int channel_assignment;
+    uint32_t bits_per_sample;
+};
+
+using FlacWriteCb = int (*)(const void*, const FlacFrameHeader*, const int32_t* const*, void*);
+using FlacErrorCb = void (*)(const void*, int, void*);
 
 struct FlacApi {
     void* handle = nullptr;
@@ -37,6 +50,12 @@ struct FlacApi {
     int (*init_file)(void*, const char*, void*, void*) = nullptr;
     int (*process_interleaved)(void*, const int32_t*, unsigned) = nullptr;
     int (*finish)(void*) = nullptr;
+
+    void* (*decoder_new)() = nullptr;
+    void (*decoder_delete)(void*) = nullptr;
+    int (*decoder_init_file)(void*, const char*, FlacWriteCb, void*, FlacErrorCb, void*) = nullptr;
+    int (*decoder_process_until_end)(void*) = nullptr;
+    int (*decoder_finish)(void*) = nullptr;
 
     static const FlacApi& get() {
         static FlacApi api = []() {
@@ -54,7 +73,14 @@ struct FlacApi {
             a.init_file = reinterpret_cast<int(*)(void*, const char*, void*, void*)>(dlsym(a.handle, "FLAC__stream_encoder_init_file"));
             a.process_interleaved = reinterpret_cast<int(*)(void*, const int32_t*, unsigned)>(dlsym(a.handle, "FLAC__stream_encoder_process_interleaved"));
             a.finish = reinterpret_cast<int(*)(void*)>(dlsym(a.handle, "FLAC__stream_encoder_finish"));
-            if (!a.encoder_new || !a.init_file || !a.process_interleaved || !a.finish) {
+
+            a.decoder_new = reinterpret_cast<void*(*)()>(dlsym(a.handle, "FLAC__stream_decoder_new"));
+            a.decoder_delete = reinterpret_cast<void(*)(void*)>(dlsym(a.handle, "FLAC__stream_decoder_delete"));
+            a.decoder_init_file = reinterpret_cast<int(*)(void*, const char*, FlacWriteCb, void*, FlacErrorCb, void*)>(dlsym(a.handle, "FLAC__stream_decoder_init_file"));
+            a.decoder_process_until_end = reinterpret_cast<int(*)(void*)>(dlsym(a.handle, "FLAC__stream_decoder_process_until_end_of_stream"));
+            a.decoder_finish = reinterpret_cast<int(*)(void*)>(dlsym(a.handle, "FLAC__stream_decoder_finish"));
+            if (!a.encoder_new || !a.init_file || !a.process_interleaved || !a.finish ||
+                !a.decoder_new || !a.decoder_init_file || !a.decoder_process_until_end || !a.decoder_finish) {
                 throw std::runtime_error("Missing symbols in libFLAC");
             }
             return a;
@@ -710,6 +736,92 @@ std::vector<float> read_wav_mono(const std::string& path, int& out_sr) {
     return out;
 }
 
+struct FlacDecodeCtx {
+    std::vector<float> mono;
+    int sample_rate = 0;
+    bool had_error = false;
+};
+
+int flac_decode_write_cb(
+    const void*,
+    const FlacFrameHeader* frame,
+    const int32_t* const* buffer,
+    void* client_data
+) {
+    auto* ctx = static_cast<FlacDecodeCtx*>(client_data);
+    const uint32_t n = frame->blocksize;
+    const uint32_t ch = frame->channels;
+    const uint32_t bps = frame->bits_per_sample;
+    if (ctx->sample_rate == 0) {
+        ctx->sample_rate = static_cast<int>(frame->sample_rate);
+    }
+    if (n == 0 || ch == 0 || bps == 0) return 0;
+
+    const double inv_scale = 1.0 / static_cast<double>(1ULL << (bps - 1));
+    const size_t base = ctx->mono.size();
+    ctx->mono.resize(base + n);
+    if (ch == 1) {
+        const int32_t* c0 = buffer[0];
+        for (uint32_t i = 0; i < n; ++i) {
+            ctx->mono[base + i] = static_cast<float>(static_cast<double>(c0[i]) * inv_scale);
+        }
+    } else {
+        const double inv_ch_scale = inv_scale / static_cast<double>(ch);
+        for (uint32_t i = 0; i < n; ++i) {
+            double sum = 0.0;
+            for (uint32_t c = 0; c < ch; ++c) {
+                sum += static_cast<double>(buffer[c][i]);
+            }
+            ctx->mono[base + i] = static_cast<float>(sum * inv_ch_scale);
+        }
+    }
+    return 0; // FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE
+}
+
+void flac_decode_error_cb(const void*, int, void* client_data) {
+    auto* ctx = static_cast<FlacDecodeCtx*>(client_data);
+    ctx->had_error = true;
+}
+
+std::vector<float> read_flac_mono(const std::string& path, int& out_sr) {
+    const FlacApi& flac = FlacApi::get();
+    void* dec = flac.decoder_new();
+    if (!dec) throw std::runtime_error("FLAC__stream_decoder_new failed");
+
+    FlacDecodeCtx ctx;
+    ctx.mono.reserve(static_cast<size_t>(std::max(out_sr, 22050)) * 120);
+
+    int init_st = flac.decoder_init_file(
+        dec, path.c_str(), flac_decode_write_cb, nullptr, flac_decode_error_cb, &ctx
+    );
+    if (init_st != 0) {
+        flac.decoder_delete(dec);
+        throw std::runtime_error("FLAC__stream_decoder_init_file failed: " + path);
+    }
+
+    int ok = flac.decoder_process_until_end(dec);
+    flac.decoder_finish(dec);
+    flac.decoder_delete(dec);
+
+    if (!ok || ctx.had_error) {
+        throw std::runtime_error("FLAC decoding failed: " + path);
+    }
+    if (ctx.sample_rate > 0) out_sr = ctx.sample_rate;
+    return std::move(ctx.mono);
+}
+
+std::vector<float> read_audio_mono(const std::string& path, int& out_sr) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open audio file: " + path);
+    char magic[4] = {0, 0, 0, 0};
+    ifs.read(magic, 4);
+    ifs.close();
+    if (std::memcmp(magic, "fLaC", 4) == 0) {
+        return read_flac_mono(path, out_sr);
+    }
+    return read_wav_mono(path, out_sr);
+}
+
 std::string sha256_file(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Cannot open file for sha256: " + path);
@@ -1006,14 +1118,86 @@ FlacResult mix_wav_paths_and_encode_flac(
 
     std::vector<StemBuffer> stems;
     stems.reserve(track_wav_paths.size());
-    for (const auto& [track, wav_path] : track_wav_paths) {
+    for (const auto& [track, audio_path] : track_wav_paths) {
         int sr = cfg.sample_rate_hz;
         StemBuffer sb;
         sb.role = track_to_role(track);
-        sb.mono = read_wav_mono(wav_path, sr);
+        sb.mono = read_audio_mono(audio_path, sr);
         stems.push_back(std::move(sb));
     }
     return mix_and_encode_flac(stems, out_flac_path, cfg);
+}
+
+std::vector<MixStemsOutput> mix_stems_batch_native(
+    const std::vector<MixStemsJob>& jobs,
+    int num_workers
+) {
+    if (jobs.empty()) return {};
+    auto track_to_role = [](const std::string& track) -> std::string {
+        if (track == "chords" || track == "V0") return "V0";
+        if (track == "bass" || track == "V1") return "V1";
+        if (track == "melody" || track == "V2") return "V2";
+        if (track == "percussion" || track == "V9") return "V9";
+        return track;
+    };
+
+    std::vector<MixStemsOutput> outputs(jobs.size());
+    int eff_workers = std::max(1, std::min<int>(num_workers, static_cast<int>(jobs.size())));
+    std::atomic<size_t> next_idx{0};
+    std::mutex exc_mutex;
+    std::exception_ptr first_exc = nullptr;
+
+    auto worker_fn = [&]() {
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lock(exc_mutex);
+                if (first_exc) return;
+            }
+            size_t idx = next_idx.fetch_add(1);
+            if (idx >= jobs.size()) return;
+            try {
+                const auto& job = jobs[idx];
+                MixStemsOutput out;
+                out.ordinal = job.ordinal;
+                std::vector<StemBuffer> stems;
+                stems.reserve(job.track_paths.size());
+
+                auto td0 = std::chrono::steady_clock::now();
+                for (const auto& [track, stem_path] : job.track_paths) {
+                    int sr = job.mix_config.sample_rate_hz;
+                    StemBuffer sb;
+                    sb.role = track_to_role(track);
+                    sb.mono = read_audio_mono(stem_path, sr);
+                    stems.push_back(std::move(sb));
+
+                    FlacResult sr_rec;
+                    sr_rec.path = std::filesystem::absolute(std::filesystem::path(stem_path)).string();
+                    sr_rec.sha256 = sha256_file(sr_rec.path);
+                    out.stem_records[track] = std::move(sr_rec);
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                out.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+                out.mix_flac = mix_and_encode_flac(stems, job.out_mix_flac_path, job.mix_config);
+                outputs[idx] = std::move(out);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(exc_mutex);
+                if (!first_exc) first_exc = std::current_exception();
+                return;
+            }
+        }
+    };
+
+    if (eff_workers == 1) {
+        worker_fn();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(eff_workers);
+        for (int t = 0; t < eff_workers; ++t) threads.emplace_back(worker_fn);
+        for (auto& th : threads) th.join();
+    }
+    if (first_exc) std::rethrow_exception(first_exc);
+    return outputs;
 }
 
 } // namespace pcg

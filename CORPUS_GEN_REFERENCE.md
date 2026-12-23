@@ -28,6 +28,23 @@ ffmpeg -version
 python3 -c 'from sound_design import resolve_soundfonts; sfs = resolve_soundfonts(soundfont_dir="soundfonts"); print(f"Found {len(sfs)} soundfonts:", [sf.name for sf in sfs])'
 ```
 
+### Switching Back to the Python Backend (`PCG_BACKEND`)
+
+By default (`PCG_BACKEND=auto`), all pipeline stages automatically use the compiled C++20 native extension (`pcg_native`) whenever it is available for the active Python interpreter. To revert to the legacy Python/Java/FFmpeg backend (e.g. for debugging or parity checks), set `PCG_BACKEND=python`:
+
+```bash
+# For an entire shell session:
+export PCG_BACKEND=python
+
+# Or per command:
+PCG_BACKEND=python python3 target_corpus_gen.py ...
+PCG_BACKEND=python python3 render.py ...
+PCG_BACKEND=python python3 tools/project_condition_corpus.py ...
+
+# To verify which backend is active (use PCG_BACKEND=native to fail loudly if pcg_native is missing):
+python3 -c "import pcg_backend; print(pcg_backend.resolve_backend())"
+```
+
 ---
 
 ## 5,000 Song Production Pipeline (Spec 18)

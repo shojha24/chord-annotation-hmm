@@ -79,6 +79,66 @@ NB_MODULE(pcg_native, m) {
         nb::arg("power_chord_distortion") = false
     );
 
+    m.def("mix_stems_batch",
+        [](const std::vector<nb::dict>& py_jobs, int num_workers) {
+            std::vector<MixStemsJob> jobs;
+            jobs.reserve(py_jobs.size());
+            for (const auto& pj : py_jobs) {
+                MixStemsJob j;
+                j.ordinal = nb::cast<int64_t>(pj["ordinal"]);
+                j.out_mix_flac_path = nb::cast<std::string>(pj["out_mix_flac_path"]);
+                j.track_paths = nb::cast<std::vector<std::pair<std::string, std::string>>>(pj["track_paths"]);
+
+                nb::dict mc = nb::cast<nb::dict>(pj["mix_config"]);
+                j.mix_config.sample_rate_hz = nb::cast<int>(mc["sample_rate_hz"]);
+                j.mix_config.bit_depth = nb::cast<int>(mc["bit_depth"]);
+                j.mix_config.channels = nb::cast<int>(mc["channels"]);
+                j.mix_config.loudness_target_lufs = nb::cast<double>(mc["loudness_target_lufs"]);
+                j.mix_config.true_peak_ceiling_dbtp = nb::cast<double>(mc["true_peak_ceiling_dbtp"]);
+                j.mix_config.role_gains_db = nb::cast<std::unordered_map<std::string, double>>(mc["role_gains_db"]);
+                if (mc.contains("reverb") && !mc["reverb"].is_none()) {
+                    j.mix_config.reverb = nb::cast<std::string>(mc["reverb"]);
+                }
+                j.mix_config.detune_cents = nb::cast<double>(mc["detune_cents"]);
+                j.mix_config.production_fx = nb::cast<bool>(mc["production_fx"]);
+                j.mix_config.eq_tilt_db = nb::cast<double>(mc["eq_tilt_db"]);
+                j.mix_config.power_chord_distortion = nb::cast<bool>(mc["power_chord_distortion"]);
+
+                jobs.push_back(std::move(j));
+            }
+
+            std::vector<MixStemsOutput> outs;
+            {
+                nb::gil_scoped_release release;
+                outs = mix_stems_batch_native(jobs, num_workers);
+            }
+
+            nb::list py_outs;
+            for (const auto& o : outs) {
+                nb::dict d;
+                d["ordinal"] = o.ordinal;
+                nb::dict stems_d;
+                for (const auto& [track, res] : o.stem_records) {
+                    nb::dict r;
+                    r["path"] = res.path;
+                    r["sha256"] = res.sha256;
+                    stems_d[track.c_str()] = r;
+                }
+                d["stem_records"] = stems_d;
+                nb::dict m;
+                m["path"] = o.mix_flac.path;
+                m["sha256"] = o.mix_flac.sha256;
+                d["mix_flac"] = m;
+                d["decode_ms"] = o.decode_ms;
+                d["dsp_ms"] = o.mix_flac.dsp_ms;
+                d["flac_ms"] = o.mix_flac.flac_ms;
+                py_outs.append(d);
+            }
+            return py_outs;
+        },
+        nb::arg("jobs"), nb::arg("num_workers") = 14
+    );
+
     // -------------------------------------------------------------------------
     // T3 + T1: SoundFont-sharded FluidSynth Pool + In-Memory Stem & Mix FLAC
     // -------------------------------------------------------------------------

@@ -237,7 +237,9 @@ def _mix_flac(
         and subprocess.run is _ORIG_SUBPROCESS_RUN
         and Path(executable).name == "ffmpeg"
         and all(
-            str(p).lower().endswith(".wav") and Path(p).is_file() and Path(p).stat().st_size > 0
+            str(p).lower().endswith((".wav", ".flac"))
+            and Path(p).is_file()
+            and Path(p).stat().st_size >= 44
             for _, p in wav_paths
         )
     ):
@@ -1017,7 +1019,119 @@ def mix_audio_bundle_from_stems(
     completed = 0
     workers = min(14, total, os.cpu_count() or 1)
     native_timing_ms = None
-    if workers > 1:
+
+    from pcg_backend import pcg_native, use_native
+    can_use_native_mix = (
+        use_native()
+        and hasattr(pcg_native, "mix_stems_batch")
+        and subprocess.run is _ORIG_SUBPROCESS_RUN
+        and Path(ffmpeg_bin).name == "ffmpeg"
+    )
+    if can_use_native_mix:
+        reverb_norm = "" if not reverb or reverb.lower() in ("none", "off", "false") else reverb.lower()
+        native_jobs = []
+        per_song_meta = {}
+        for (
+            ordinal,
+            selected_roles,
+            stem_paths_for_ordinal,
+            song_dir,
+            _ffmpeg_exe,
+            _eff_prof,
+            _seed,
+            _gain_jitter_db,
+            _reverb,
+            _detune_cents,
+            _production_fx,
+            song_pcd,
+        ) in song_args:
+            selected_tracks = [ROLE_TO_TRACK[role] for role in selected_roles]
+            missing = [
+                track for track in selected_tracks
+                if track not in stem_paths_for_ordinal or not Path(stem_paths_for_ordinal[track]).is_file()
+            ]
+            if missing:
+                raise ValueError(
+                    f"selected roles have no stem audio for song {ordinal}: {missing}"
+                )
+            track_paths = []
+            for track in selected_tracks:
+                p = Path(stem_paths_for_ordinal[track])
+                if not str(p).lower().endswith((".wav", ".flac")) or p.stat().st_size < 44:
+                    can_use_native_mix = False
+                    break
+                track_paths.append((track, str(p)))
+            if not can_use_native_mix:
+                break
+            song_dir.mkdir(parents=True, exist_ok=True)
+            song_gains = dict(effective_profile["role_gains_db"])
+            jitter = sample_gain_jitter_for_ordinal(seed, ordinal, gain_jitter_db)
+            for role, delta in jitter.items():
+                if role in song_gains:
+                    song_gains[role] = float(song_gains[role]) + delta
+            song_detune = sample_detune_for_ordinal(seed, ordinal, detune_cents) if detune_cents > 0.0 else 0.0
+            song_eq_tilt = sample_eq_tilt_for_ordinal(seed, ordinal) if production_fx else 0.0
+            native_jobs.append({
+                "ordinal": ordinal,
+                "track_paths": track_paths,
+                "out_mix_flac_path": str(song_dir / "mix.flac"),
+                "mix_config": {
+                    "sample_rate_hz": int(effective_profile["sample_rate_hz"]),
+                    "bit_depth": int(effective_profile["bit_depth"]),
+                    "channels": int(effective_profile["channels"]),
+                    "loudness_target_lufs": float(effective_profile["loudness_target_lufs"]),
+                    "true_peak_ceiling_dbtp": float(effective_profile["true_peak_ceiling_dbtp"]),
+                    "role_gains_db": {str(k): float(v) for k, v in song_gains.items()},
+                    "reverb": reverb_norm,
+                    "detune_cents": float(song_detune),
+                    "production_fx": bool(production_fx),
+                    "eq_tilt_db": float(song_eq_tilt),
+                    "power_chord_distortion": bool(song_pcd),
+                },
+            })
+            per_song_meta[ordinal] = (selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd)
+
+    if can_use_native_mix:
+        batch_outs = pcg_native.mix_stems_batch(native_jobs, max(1, workers))
+        total_decode_ms = 0.0
+        total_dsp_ms = 0.0
+        total_flac_ms = 0.0
+        for bo in batch_outs:
+            ordinal = bo["ordinal"]
+            total_decode_ms += float(bo.get("decode_ms", 0.0))
+            total_dsp_ms += float(bo.get("dsp_ms", 0.0))
+            total_flac_ms += float(bo.get("flac_ms", 0.0))
+            selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd = per_song_meta[ordinal]
+            audio_records[str(ordinal)] = {
+                "render_seed": derive_seed(seed, "audio-render", ordinal),
+                "selected_roles": list(selected_roles),
+                "stems": bo["stem_records"],
+                "mix": bo["mix_flac"],
+                "format": effective_profile["format"],
+                "sample_rate_hz": effective_profile["sample_rate_hz"],
+                "bit_depth": effective_profile["bit_depth"],
+                "channels": effective_profile["channels"],
+                "tail_policy": effective_profile["tail_policy"],
+                "role_gains_db": {
+                    role: song_gains[role]
+                    for role in selected_roles
+                },
+                "gain_jitter_applied_db": {
+                    role: jitter[role]
+                    for role in selected_roles
+                },
+                "detune_cents_applied": song_detune,
+                "reverb_applied": reverb,
+                "production_fx_applied": production_fx,
+                "eq_tilt_db_applied": song_eq_tilt,
+                "power_chord_distortion_applied": song_pcd,
+            }
+        native_timing_ms = {
+            "decode_ms": total_decode_ms,
+            "mix_dsp_ms": total_dsp_ms,
+            "mix_flac_ms": total_flac_ms,
+        }
+    elif workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as executor:
             for ordinal_key, record in executor.map(
                 _mix_song_from_stems_worker, song_args
@@ -1088,6 +1202,8 @@ def mix_audio_bundle_from_stems(
             result["asset"] = [dict(a) if isinstance(a, Mapping) else a for a in asset_info]
         else:
             result["asset"] = asset_info
+    if native_timing_ms is not None:
+        result["native_timing_ms"] = native_timing_ms
     return result
 
 
