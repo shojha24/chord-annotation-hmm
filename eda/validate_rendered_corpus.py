@@ -51,7 +51,10 @@ _ARPEGGIO_MIN_SUSTAIN_SIXTEENTHS = 2
 
 def _parse_note(token: str) -> int | None:
     if token.startswith("R"):
-        if token[1:] not in {*DURATION_BEATS, "s"}:
+        if (
+            token[1:] not in {*DURATION_BEATS, "s"}
+            and re.fullmatch(r"/\d+(?:\.\d+)?", token[1:]) is None
+        ):
             raise ValueError(f"invalid rest token {token!r}")
         return None
     match = _NOTE.fullmatch(token)
@@ -89,10 +92,15 @@ def _parse_track_details(tokens: list[str]) -> list[dict]:
             continue
         if token.startswith("R"):
             _parse_note(token)
+            rest_duration = token[1:]
             events.append({
                 "midis": [],
-                "duration": token[1:],
-                "duration_sixteenths": _standard_duration_sixteenths(token[1:]),
+                "duration": rest_duration,
+                "duration_sixteenths": (
+                    _standard_duration_sixteenths(rest_duration)
+                    if not rest_duration.startswith("/")
+                    else float(rest_duration[1:]) * 16
+                ),
                 "velocity": None,
                 "onset_sixteenths": pending_onset,
                 "is_rest": True,
@@ -256,6 +264,497 @@ def parse_score_blocks(path: str | Path) -> dict[int, str]:
     return blocks
 
 
+def _parse_strict_score_blocks(path: Path) -> list[tuple[int, str]]:
+    """Parse the exact three-line block shape used by multitrack exports."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    blocks = []
+    cursor = 0
+    while cursor < len(lines):
+        start = lines[cursor]
+        match = re.fullmatch(r"START_SONG_(\d+)", start)
+        if match is None:
+            raise ValueError(f"expected start marker at line {cursor + 1}")
+        if cursor + 2 >= len(lines):
+            raise ValueError(f"truncated score block at line {cursor + 1}")
+        score_line = lines[cursor + 1]
+        if not score_line.strip():
+            raise ValueError(f"blank score line at line {cursor + 2}")
+        if lines[cursor + 2] != "END_SONG":
+            raise ValueError(
+                f"expected END_SONG at line {cursor + 3}"
+            )
+        blocks.append((int(match.group(1)), score_line))
+        cursor += 3
+    return blocks
+
+
+def _voice_token_segments(line: str) -> dict[str, list[str]]:
+    tokens = line.split()
+    positions = [
+        index for index, token in enumerate(tokens)
+        if _VOICE.fullmatch(token)
+    ]
+    if not positions:
+        raise ValueError("score line contains no voice marker")
+    voices: dict[str, list[str]] = {}
+    for position_index, start in enumerate(positions):
+        voice = tokens[start]
+        if voice in voices:
+            raise ValueError(f"score line contains duplicate {voice} track")
+        end = (
+            positions[position_index + 1]
+            if position_index + 1 < len(positions)
+            else len(tokens)
+        )
+        fragment_start = (
+            start - 1
+            if position_index > 0
+            and start > 0
+            and tokens[start - 1].startswith("T")
+            else (0 if position_index == 0 else start)
+        )
+        voices[voice] = tokens[fragment_start:end]
+    return voices
+
+
+def _multitrack_block_hash(ordinal: int, line: str) -> str:
+    canonical = f"START_SONG_{ordinal}\n{line}\nEND_SONG\n"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _multitrack_source_timeline(record: dict) -> float | None:
+    source_dir = record.get("source_dir")
+    source_file = record.get("source_file")
+    if not isinstance(source_dir, str) or not isinstance(source_file, str):
+        return None
+    source_path = Path(source_dir) / source_file
+    if not source_path.is_file():
+        return None
+    try:
+        progression = json.loads(source_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    total = 0.0
+    for event in progression.get("chords", ()):
+        duration = event.get("duration_token")
+        if not isinstance(duration, str) or duration not in DURATION_BEATS:
+            return None
+        total += float(DURATION_BEATS[duration]) * 4.0
+    return total
+
+
+def validate_multitrack_outputs(
+    mixed_path: str | Path,
+    chords_path: str | Path,
+    bass_path: str | Path,
+    percussion_path: str | Path,
+    manifest_path: str | Path,
+    melody_path: str | Path | None = None,
+) -> dict:
+    """Validate synchronized role files and their declared manifest pairing."""
+    paths = {
+        "mixed": Path(mixed_path).resolve(),
+        "chords": Path(chords_path).resolve(),
+        "bass": Path(bass_path).resolve(),
+        "percussion": Path(percussion_path).resolve(),
+        "manifest": Path(manifest_path).resolve(),
+    }
+    if melody_path is not None:
+        paths["melody"] = Path(melody_path).resolve()
+    report = {
+        "valid": False,
+        "mixed": str(paths["mixed"]),
+        "chords": str(paths["chords"]),
+        "bass": str(paths["bass"]),
+        "percussion": str(paths["percussion"]),
+        "manifest": str(paths["manifest"]),
+        "song_count": 0,
+        "issues": [],
+        "hard_failure_count": 0,
+    }
+    if "melody" in paths:
+        report["melody"] = str(paths["melody"])
+
+    def fail(category: str, detail: str) -> None:
+        report["issues"].append({
+            "category": category,
+            "detail": detail,
+        })
+        report["hard_failure_count"] += 1
+
+    file_bytes: dict[str, bytes] = {}
+    file_text: dict[str, str] = {}
+    file_roles = (
+        ("mixed", "chords", "bass", "melody", "percussion")
+        if "melody" in paths
+        else ("mixed", "chords", "bass", "percussion")
+    )
+    for role in file_roles:
+        path = paths[role]
+        if not path.is_file():
+            fail("multitrack_missing_file", f"{role}: {path}")
+            continue
+        try:
+            raw = path.read_bytes()
+            file_bytes[role] = raw
+            file_text[role] = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            fail("multitrack_missing_file", f"{role}: {error}")
+
+    try:
+        manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        fail("multitrack_manifest_mismatch", str(error))
+        return report
+    if not isinstance(manifest, dict):
+        fail("multitrack_manifest_mismatch", "manifest must be an object")
+        return report
+
+    track_outputs = manifest.get("track_outputs")
+    records = manifest.get("records")
+    if not isinstance(track_outputs, dict) or not isinstance(records, list):
+        fail(
+            "multitrack_manifest_mismatch",
+            "manifest must declare track_outputs and records",
+        )
+        return report
+    if track_outputs.get("schema_version") != 1:
+        fail(
+            "multitrack_manifest_mismatch",
+            f"unsupported track_outputs.schema_version="
+            f"{track_outputs.get('schema_version')!r}",
+        )
+    declared_output = manifest.get("output")
+    if (
+        not isinstance(declared_output, str)
+        or Path(declared_output).resolve() != paths["mixed"]
+    ):
+        fail(
+            "multitrack_manifest_mismatch",
+            "manifest output does not match the mixed score path",
+        )
+    declared_paths = track_outputs.get("paths")
+    has_melody = (
+        "melody" in paths
+        or (
+            isinstance(declared_paths, dict)
+            and "melody" in declared_paths
+        )
+        or (
+            isinstance(track_outputs.get("voices"), dict)
+            and "melody" in track_outputs["voices"]
+        )
+    )
+    if has_melody and "melody" not in paths:
+        fail(
+            "multitrack_missing_file",
+            "melody: no V2 sidecar path was supplied",
+        )
+    expected_voices = {
+        "mixed": (
+            ["V0", "V1", "V2", "V9"]
+            if has_melody
+            else ["V0", "V1", "V9"]
+        ),
+        "chords": ["V0"],
+        "bass": ["V1"],
+        "percussion": ["V9"],
+    }
+    if has_melody:
+        expected_voices["melody"] = ["V2"]
+    if not isinstance(declared_paths, dict):
+        fail("multitrack_manifest_mismatch", "track_outputs.paths is missing")
+    else:
+        for role in expected_voices:
+            if role not in paths:
+                continue
+            declared = declared_paths.get(role)
+            if (
+                not isinstance(declared, str)
+                or Path(declared).resolve() != paths[role]
+            ):
+                fail(
+                    "multitrack_manifest_mismatch",
+                    f"{role} path does not match the declared output",
+                )
+    if track_outputs.get("voices") != expected_voices:
+        fail(
+            "multitrack_voice_mismatch",
+            f"expected={expected_voices!r} "
+            f"actual={track_outputs.get('voices')!r}",
+        )
+
+    declared_count = track_outputs.get("song_count")
+    if (
+        not isinstance(declared_count, int)
+        or isinstance(declared_count, bool)
+        or declared_count < 0
+    ):
+        fail("multitrack_manifest_mismatch", "invalid track_outputs.song_count")
+        declared_count = len(records)
+    report["song_count"] = declared_count
+    if len(records) != declared_count:
+        fail(
+            "multitrack_song_count_mismatch",
+            f"manifest records={len(records)} declared={declared_count}",
+        )
+
+    parsed: dict[str, list[tuple[int, str]]] = {}
+    for role, text in file_text.items():
+        try:
+            parsed[role] = _parse_strict_score_blocks(paths[role])
+        except ValueError as error:
+            fail("multitrack_marker_mismatch", f"{role}: {error}")
+
+    sequences = {
+        role: [ordinal for ordinal, _line in blocks]
+        for role, blocks in parsed.items()
+    }
+    mixed_ordinals = sequences.get("mixed")
+    if mixed_ordinals is not None:
+        for role, ordinals in sequences.items():
+            if role != "mixed" and ordinals != mixed_ordinals:
+                fail(
+                    "multitrack_marker_mismatch",
+                    f"{role} marker sequence differs from mixed",
+                )
+    declared_ordinals = track_outputs.get("ordinals")
+    manifest_ordinals = [
+        record.get("ordinal") if isinstance(record, dict) else None
+        for record in records
+    ]
+    expected_ordinals = list(range(declared_count))
+    if (
+        declared_ordinals != expected_ordinals
+        or manifest_ordinals != expected_ordinals
+        or any(ordinals != expected_ordinals for ordinals in sequences.values())
+    ):
+        fail(
+            "multitrack_ordinal_mismatch",
+            f"expected={expected_ordinals!r}",
+        )
+    for role in file_roles:
+        blocks = parsed.get(role)
+        if blocks is not None and len(blocks) != declared_count:
+            fail(
+                "multitrack_song_count_mismatch",
+                f"{role} blocks={len(blocks)} declared={declared_count}",
+            )
+
+    complete_hashes = track_outputs.get("sha256")
+    if not isinstance(complete_hashes, dict):
+        fail("multitrack_manifest_mismatch", "track_outputs.sha256 is missing")
+    else:
+        for role, raw in file_bytes.items():
+            actual = hashlib.sha256(raw).hexdigest()
+            if complete_hashes.get(role) != actual:
+                fail(
+                    "multitrack_hash_mismatch",
+                    f"{role}: manifest={complete_hashes.get(role)!r} "
+                    f"actual={actual}",
+                )
+
+    records_by_ordinal = {
+        record.get("ordinal"): record
+        for record in records
+        if isinstance(record, dict)
+    }
+    for role, blocks in parsed.items():
+        if role not in expected_voices:
+            continue
+        required = set(expected_voices[role])
+        for ordinal, line in blocks:
+            try:
+                segments = _voice_token_segments(line)
+            except ValueError as error:
+                fail(
+                    "multitrack_voice_mismatch",
+                    f"{role} ordinal={ordinal}: {error}",
+                )
+                continue
+            if set(segments) != required:
+                fail(
+                    "multitrack_voice_mismatch",
+                    f"{role} ordinal={ordinal}: expected={required!r} "
+                    f"actual={set(segments)!r}",
+                )
+
+    mixed_blocks = dict(parsed.get("mixed", ()))
+    role_blocks = {
+        role: dict(parsed.get(role, ()))
+        for role in ("chords", "bass", "melody", "percussion")
+        if role in file_roles
+    }
+    for ordinal, mixed_line in mixed_blocks.items():
+        try:
+            mixed_segments = _voice_token_segments(mixed_line)
+        except ValueError:
+            continue
+        for role, voice in (
+            ("chords", "V0"),
+            ("bass", "V1"),
+            *(
+                (("melody", "V2"),)
+                if has_melody
+                else ()
+            ),
+            ("percussion", "V9"),
+        ):
+            role_line = role_blocks[role].get(ordinal)
+            if role_line is None:
+                continue
+            try:
+                role_segments = _voice_token_segments(role_line)
+            except ValueError:
+                continue
+            mixed_content = [
+                token for token in mixed_segments.get(voice, [])
+                if not token.startswith("T")
+            ]
+            role_content = [
+                token for token in role_segments.get(voice, [])
+                if not token.startswith("T")
+            ]
+            if mixed_content != role_content:
+                fail(
+                    "multitrack_role_content_mismatch",
+                    f"{role} ordinal={ordinal} does not match mixed {voice}",
+                )
+
+    record_hashes = {
+        "mixed": mixed_blocks,
+        "chords": role_blocks["chords"],
+        "bass": role_blocks["bass"],
+        **(
+            {"melody": role_blocks["melody"]}
+            if has_melody
+            else {}
+        ),
+        "percussion": role_blocks["percussion"],
+    }
+    for ordinal, record in records_by_ordinal.items():
+        if not isinstance(ordinal, int):
+            continue
+        declared_hashes = record.get("track_hashes")
+        if not isinstance(declared_hashes, dict):
+            fail(
+                "multitrack_manifest_mismatch",
+                f"record {ordinal} is missing track_hashes",
+            )
+            continue
+        for role, blocks in record_hashes.items():
+            line = blocks.get(ordinal)
+            if line is None:
+                continue
+            actual = _multitrack_block_hash(ordinal, line)
+            if declared_hashes.get(role) != actual:
+                fail(
+                    "multitrack_hash_mismatch",
+                    f"record={ordinal} role={role}",
+                )
+
+    for ordinal, mixed_line in mixed_blocks.items():
+        try:
+            mixed_segments = _voice_token_segments(mixed_line)
+            details = {
+                voice: _parse_track_details(mixed_segments[voice])
+                for voice in (
+                    ("V0", "V1", "V2", "V9")
+                    if has_melody
+                    else ("V0", "V1", "V9")
+                )
+            }
+        except (KeyError, ValueError) as error:
+            fail(
+                "multitrack_timeline_mismatch",
+                f"mixed ordinal={ordinal}: {error}",
+            )
+            continue
+        timelines = {
+            voice: _track_timeline_sixteenths(
+                tokens,
+                absolute=voice == "V0",
+            )
+            for voice, tokens in details.items()
+        }
+        if len({round(value, 9) for value in timelines.values()}) != 1:
+            fail(
+                "multitrack_timeline_mismatch",
+                f"mixed ordinal={ordinal}: timelines={timelines!r}",
+            )
+        record = records_by_ordinal.get(ordinal)
+        if isinstance(record, dict):
+            expected_timeline = _multitrack_source_timeline(record)
+            if (
+                expected_timeline is not None
+                and not math.isclose(
+                    timelines["V0"],
+                    expected_timeline,
+                    rel_tol=0,
+                    abs_tol=1e-6,
+                )
+            ):
+                fail(
+                    "multitrack_timeline_mismatch",
+                    f"ordinal={ordinal}: expected={expected_timeline} "
+                    f"actual={timelines['V0']}",
+                )
+        for role, voice in (
+            ("chords", "V0"),
+            ("bass", "V1"),
+            *(
+                (("melody", "V2"),)
+                if has_melody
+                else ()
+            ),
+            ("percussion", "V9"),
+        ):
+            role_line = role_blocks[role].get(ordinal)
+            if role_line is None:
+                continue
+            try:
+                role_segments = _voice_token_segments(role_line)
+                role_details = _parse_track_details(role_segments[voice])
+                role_timeline = _track_timeline_sixteenths(
+                    role_details,
+                    absolute=voice == "V0",
+                )
+                mixed_timeline = timelines[voice]
+            except (KeyError, ValueError) as error:
+                fail(
+                    "multitrack_timeline_mismatch",
+                    f"{role} ordinal={ordinal}: {error}",
+                )
+                continue
+            if not math.isclose(
+                role_timeline,
+                mixed_timeline,
+                rel_tol=0,
+                abs_tol=1e-6,
+            ):
+                fail(
+                    "multitrack_timeline_mismatch",
+                    f"{role} ordinal={ordinal}: mixed={mixed_timeline} "
+                    f"role={role_timeline}",
+                )
+        if has_melody:
+            record = records_by_ordinal.get(ordinal)
+            melody_failures = _validate_melody_events(
+                details.get("V2", []),
+                record if isinstance(record, dict) else {},
+                mixed_segments.get("V2", []),
+                _track_program(mixed_segments.get("V0", [])),
+            )
+            for category, detail in melody_failures:
+                fail(
+                    category,
+                    f"ordinal={ordinal}: {detail}",
+                )
+
+    report["valid"] = not report["issues"]
+    return report
+
+
 def _label_dict(chord) -> dict:
     return {
         "is_no_chord": chord.is_no_chord,
@@ -312,6 +811,425 @@ def _issue(
         "rendered_midi": midi,
         "detail": detail,
     })
+
+
+_MELODY_ROLES = {
+    "chord_tone",
+    "extension",
+    "scale_tone",
+    "approach",
+    "passing",
+    "neighbor",
+    "enclosure",
+    "suspension",
+    "appoggiatura",
+    "held",
+    "rest",
+    "fallback",
+}
+_MELODY_PITCH_SOURCES = {
+    "source_degree",
+    "realized_voicing",
+    "global_scale",
+    "chromatic_neighbor",
+    "previous_melody",
+    "rest",
+}
+_MELODY_NCT_ROLES = {
+    "approach",
+    "passing",
+    "neighbor",
+    "enclosure",
+    "suspension",
+    "appoggiatura",
+}
+_MELODY_DEGREE_ROLES = {
+    "root",
+    "3rd",
+    "5th",
+    "7th",
+    "9th",
+    "11th",
+    "13th",
+}
+
+
+def _track_program(tokens: list[str]) -> int | None:
+    for token in tokens:
+        if token.startswith("I") and token[1:].isdigit():
+            return int(token[1:])
+    return None
+
+
+def _validate_melody_events(
+    details: list[dict],
+    record: dict,
+    tokens: list[str] | None = None,
+    chord_program: int | None = None,
+) -> list[tuple[str, str]]:
+    """Validate V2 events against the record and immutable source labels."""
+    failures: list[tuple[str, str]] = []
+
+    def fail(category: str, detail: str) -> None:
+        failures.append((category, detail))
+
+    melody = record.get("melody")
+    if not isinstance(melody, dict):
+        if any(event.get("midis") for event in details):
+            fail(
+                "melody_manifest_missing",
+                "V2 contains pitched events without a melody manifest record",
+            )
+        return failures
+
+    event_details = [
+        event for event in details
+        if not event.get("is_timeline_marker")
+    ]
+    condition = melody.get("condition")
+    included = melody.get("included") is True
+    manifest_events = melody.get("events")
+    if not isinstance(manifest_events, list):
+        fail("melody_manifest_events_invalid", "melody.events must be a list")
+        manifest_events = []
+
+    if not included:
+        if any(event.get("midis") for event in event_details):
+            fail(
+                "melody_omission_has_notes",
+                "omitted melody records must contain only V2 rests",
+            )
+        if melody.get("omission_reason") != "corpus_quota" and condition == "naturalistic":
+            fail(
+                "melody_omission_reason_missing",
+                "naturalistic omitted melody is missing corpus_quota reason",
+            )
+    elif len(event_details) != len(manifest_events):
+        fail(
+            "melody_event_count_mismatch",
+            f"score={len(event_details)} manifest={len(manifest_events)}",
+        )
+
+    source_dir = record.get("source_dir")
+    source_file = record.get("source_file")
+    song = None
+    if isinstance(source_dir, str) and isinstance(source_file, str):
+        source_path = Path(source_dir) / source_file
+        try:
+            song = Song.from_dict(
+                json.loads(source_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            song = None
+    starts: list[int] = []
+    ends: list[int] = []
+    if song is not None:
+        cursor = 0
+        for chord in song.chords:
+            try:
+                duration = DURATION_BEATS[chord.duration_token] * 4
+            except KeyError:
+                song = None
+                break
+            starts.append(cursor)
+            cursor += int(duration)
+            ends.append(cursor)
+    total = ends[-1] if ends else None
+
+    score_program = _track_program(tokens or [])
+    instrument_source = melody.get("instrument_source")
+    if instrument_source not in {"melody_catalog", "chord_collapse", "omitted"}:
+        fail(
+            "melody_instrument_source_invalid",
+            f"source={instrument_source!r}",
+        )
+    instrument_program = melody.get("instrument_program")
+    if included and (
+        isinstance(instrument_program, bool)
+        or not isinstance(instrument_program, int)
+        or not 0 <= instrument_program <= 127
+    ):
+        fail(
+            "melody_instrument_manifest_invalid",
+            f"program={instrument_program!r}",
+        )
+    if included and score_program != instrument_program:
+        fail(
+            "melody_instrument_mismatch",
+            f"score={score_program!r} manifest={instrument_program!r}",
+        )
+    collapsed = melody.get("collapsed_to_chord")
+    if included and collapsed is True:
+        if (
+            melody.get("chord_instrument_program") is None
+            or chord_program != instrument_program
+            or instrument_source != "chord_collapse"
+        ):
+            fail(
+                "melody_collapse_metadata_invalid",
+                "collapsed V2 program does not match the selected V0 program",
+            )
+    elif included and collapsed is False:
+        if instrument_source != "melody_catalog":
+            fail(
+                "melody_collapse_metadata_invalid",
+                "non-collapsed melody must use the melody catalog",
+            )
+        try:
+            from instruments import MELODY_INSTRUMENTS
+            melody_programs = {
+                instrument.program for instrument in MELODY_INSTRUMENTS
+            }
+        except ImportError:
+            melody_programs = set()
+        if instrument_program not in melody_programs:
+            fail(
+                "melody_instrument_catalog_mismatch",
+                f"program={instrument_program!r}",
+            )
+
+    previous_end = 0.0
+    resolution_horizon = 2
+    generation_config = melody.get("generation_config")
+    if isinstance(generation_config, dict):
+        value = generation_config.get("nct_resolution_horizon")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            resolution_horizon = value
+    for event_index, detail in enumerate(event_details):
+        onset = detail.get("onset_sixteenths")
+        duration = detail.get("duration_sixteenths")
+        if (
+            isinstance(onset, bool)
+            or not isinstance(onset, (int, float))
+            or isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+        ):
+            fail(
+                "melody_timing_invalid",
+                f"event={event_index} onset={onset!r} duration={duration!r}",
+            )
+            continue
+        onset = float(onset)
+        duration = float(duration)
+        if not math.isfinite(onset) or not math.isfinite(duration) or duration <= 0:
+            fail("melody_timing_invalid", f"event={event_index}")
+            continue
+        if onset < previous_end - 1e-9:
+            fail("melody_overlap", f"event={event_index}")
+        previous_end = max(previous_end, onset + duration)
+        if total is not None and (
+            onset < -1e-9 or onset + duration > total + 1e-9
+        ):
+            fail(
+                "melody_timing_out_of_range",
+                f"event={event_index} end={onset + duration} total={total}",
+            )
+        raw_midis = detail.get("midis")
+        if raw_midis is None:
+            midis = []
+        elif isinstance(raw_midis, list):
+            midis = raw_midis
+        else:
+            fail("melody_midi_invalid", f"event={event_index}")
+            midis = []
+        if len(midis) > 1:
+            fail("melody_not_monophonic", f"event={event_index}")
+        if any(
+            isinstance(midi, bool) or not isinstance(midi, int) or not 0 <= midi <= 127
+            for midi in midis
+        ):
+            fail("melody_midi_invalid", f"event={event_index}")
+        if not included:
+            continue
+        if event_index >= len(manifest_events):
+            continue
+        manifest_event = manifest_events[event_index]
+        if not isinstance(manifest_event, dict):
+            fail("melody_manifest_event_invalid", f"event={event_index}")
+            continue
+        expected_midi = manifest_event.get("midi")
+        actual_midi = midis[0] if midis else None
+        if expected_midi != actual_midi:
+            fail(
+                "melody_score_manifest_mismatch",
+                f"event={event_index} midi={actual_midi!r}/{expected_midi!r}",
+            )
+        expected_onset = manifest_event.get("onset_sixteenths")
+        expected_onset_valid = (
+            isinstance(expected_onset, int)
+            and not isinstance(expected_onset, bool)
+        )
+        expected_duration = manifest_event.get("duration_sixteenths")
+        expected_duration_valid = (
+            isinstance(expected_duration, (int, float))
+            and not isinstance(expected_duration, bool)
+            and math.isfinite(float(expected_duration))
+        )
+        if (
+            not expected_duration_valid
+            or not expected_onset_valid
+            or expected_onset != int(onset)
+            or not (
+                expected_duration_valid
+                and math.isclose(
+                    float(expected_duration),
+                    duration,
+                    rel_tol=0,
+                    abs_tol=1e-6,
+                )
+            )
+        ):
+            fail(
+                "melody_score_manifest_mismatch",
+                f"event={event_index} timing",
+            )
+        role = manifest_event.get("role")
+        pitch_source = manifest_event.get("pitch_source")
+        if role not in _MELODY_ROLES:
+            fail("melody_role_invalid", f"event={event_index} role={role!r}")
+        if pitch_source not in _MELODY_PITCH_SOURCES:
+            fail(
+                "melody_pitch_source_invalid",
+                f"event={event_index} source={pitch_source!r}",
+            )
+        indices = manifest_event.get("source_event_indices")
+        if (
+            song is None
+            or not isinstance(indices, list)
+            or not indices
+            or any(
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not 0 <= index < len(song.chords)
+                for index in indices
+            )
+        ):
+            fail("melody_source_mapping_invalid", f"event={event_index}")
+            continue
+        if indices != list(range(indices[0], indices[-1] + 1)):
+            fail(
+                "melody_source_mapping_invalid",
+                f"event={event_index} indices={indices!r}",
+            )
+        if (
+            starts[indices[0]] > onset + 1e-6
+            or ends[indices[-1]] < onset + duration - 1e-6
+        ):
+            fail(
+                "melody_source_mapping_invalid",
+                f"event={event_index} span={onset}:{onset + duration}",
+            )
+        source_events = [song.chords[index] for index in indices]
+        if actual_midi is not None and (
+            isinstance(actual_midi, bool)
+            or not isinstance(actual_midi, int)
+            or not 0 <= actual_midi <= 127
+        ):
+            continue
+        if any(event.is_no_chord for event in source_events):
+            if actual_midi is not None:
+                fail(
+                    "melody_no_chord_pitch",
+                    f"event={event_index} indices={indices!r}",
+                )
+            if role != "rest" or pitch_source != "rest":
+                fail(
+                    "melody_rest_metadata_invalid",
+                    f"event={event_index}",
+                )
+            continue
+        if actual_midi is None:
+            if role != "rest" or pitch_source != "rest":
+                fail(
+                    "melody_rest_metadata_invalid",
+                    f"event={event_index}",
+                )
+            continue
+        degree_role = manifest_event.get("degree_role")
+        if degree_role is not None and degree_role not in _MELODY_DEGREE_ROLES:
+            fail(
+                "melody_degree_role_invalid",
+                f"event={event_index} degree_role={degree_role!r}",
+            )
+        merged_from = manifest_event.get("merged_from")
+        if merged_from is not None and (
+            not isinstance(merged_from, list)
+            or any(role not in _MELODY_DEGREE_ROLES for role in merged_from)
+        ):
+            fail(
+                "melody_merged_role_invalid",
+                f"event={event_index} merged_from={merged_from!r}",
+            )
+        if pitch_source == "source_degree":
+            degree_sets = []
+            for chord in source_events:
+                root_pc = (song.tonic_pc + chord.root_interval) % 12
+                degree_sets.append({
+                    (root_pc + degree.semitone) % 12
+                    for degree in resolve_degrees(chord)
+                })
+            if any(actual_midi % 12 not in active_pcs for active_pcs in degree_sets):
+                fail(
+                    "melody_source_degree_mismatch",
+                    f"event={event_index} pc={actual_midi % 12} "
+                    f"active={sorted(set.intersection(*degree_sets))}",
+                )
+            if merged_from is not None and degree_role in _MELODY_DEGREE_ROLES:
+                degrees = resolve_degrees(source_events[0])
+                expected_merged = next(
+                    (
+                        list(degree.merged_from)
+                        for degree in degrees
+                        if degree.role == degree_role
+                    ),
+                    None,
+                )
+                if expected_merged is None or merged_from != expected_merged:
+                    fail(
+                        "melody_merged_role_mismatch",
+                        f"event={event_index} expected={expected_merged!r} "
+                        f"actual={merged_from!r}",
+                    )
+        elif pitch_source == "realized_voicing":
+            evidence = melody.get("realized_voicing_evidence")
+            realized_midis = []
+            if isinstance(evidence, list):
+                source_index = indices[0]
+                if source_index < len(evidence):
+                    source_evidence = evidence[source_index]
+                    if isinstance(source_evidence, dict):
+                        values = source_evidence.get("realized_midis")
+                        if isinstance(values, list):
+                            realized_midis.extend(values)
+            if actual_midi not in realized_midis:
+                fail(
+                    "melody_realized_voicing_mismatch",
+                    f"event={event_index} midi={actual_midi!r}",
+                )
+        if role in _MELODY_NCT_ROLES:
+            target = manifest_event.get("resolution_target")
+            if (
+                isinstance(target, bool)
+                or not isinstance(target, int)
+                or not 0 <= target <= 127
+            ):
+                fail(
+                    "melody_nct_target_missing",
+                    f"event={event_index}",
+                )
+            else:
+                resolved = False
+                for future in event_details[event_index + 1:event_index + 1 + resolution_horizon]:
+                    future_midis = future.get("midis") or []
+                    if future_midis and future_midis[0] % 12 == target % 12:
+                        resolved = True
+                        break
+                if not resolved:
+                    fail(
+                        "melody_nct_unresolved",
+                        f"event={event_index} target={target!r}",
+                    )
+    return failures
 
 
 def _load_manifest(path: Path) -> dict:
@@ -1380,6 +2298,40 @@ def validate_corpus(
         "no_chord_duration_seconds": 0.0,
         "duration_seconds": 0.0,
     }
+    if "track_outputs" in manifest:
+        declared_paths = (
+            manifest.get("track_outputs", {}).get("paths", {})
+            if isinstance(manifest.get("track_outputs"), dict)
+            else {}
+        )
+
+        def declared_or_derived(role: str) -> Path:
+            value = declared_paths.get(role)
+            if isinstance(value, str):
+                return Path(value)
+            if role == "mixed":
+                return score_path
+            return score_path.with_name(
+                f"{score_path.stem}_{role}{score_path.suffix}"
+            )
+
+        melody_declared = (
+            declared_or_derived("melody")
+            if isinstance(declared_paths, dict)
+            and "melody" in declared_paths
+            else None
+        )
+        multitrack = validate_multitrack_outputs(
+            score_path,
+            declared_or_derived("chords"),
+            declared_or_derived("bass"),
+            declared_or_derived("percussion"),
+            manifest_path,
+            melody_declared,
+        )
+        report["multitrack"] = multitrack
+        report["issues"].extend(multitrack["issues"])
+        report["hard_failure_count"] += multitrack["hard_failure_count"]
     extension_counts = defaultdict(lambda: {
         "events": 0,
         "extension_events": 0,
@@ -1470,7 +2422,14 @@ def validate_corpus(
                 issues, "genre_mismatch", record,
                 detail=f"expected={expected_genre} actual={actual_genre}",
             )
-        for field in ("genre", "tonic_pc", "bpm", "num_chords"):
+        for field in (
+            "genre",
+            "tonic_pc",
+            "bpm",
+            "num_chords",
+            "mode",
+            "scale_pcs",
+        ):
             expected = len(song.chords) if field == "num_chords" and field not in progression \
                 else progression.get(field, 120 if field == "bpm" else None)
             if record.get(field) != expected:

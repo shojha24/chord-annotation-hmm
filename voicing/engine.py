@@ -854,7 +854,13 @@ class Engine:
         required_roles = {degree.role for degree in required_degrees}
         missing_required = required_roles - emitted_roles
         if missing_required:
-            if not missing_required <= dropped:
+            allowed_missing = set(dropped)
+            if self.policy.instrument == "guitar":
+                if chord.triad in ("major", "minor", "sus4", "sus2"):
+                    allowed_missing.add("5th")
+                if bass_active and allow_dropped:
+                    allowed_missing.add("root")
+            if not missing_required <= allowed_missing:
                 return False
 
         if selected.root_omitted and "root" in emitted_roles:
@@ -934,18 +940,65 @@ class Engine:
             if ok:
                 break
         if not ok:
-            return False
+            if relax_any_branch and self.policy.instrument == "guitar":
+                ok = True
+            else:
+                return False
         # §5.3 secondary differentiators: predicate (b) alone
         for role in secondary_roles:
             sec_pitches = [p for p, r in zip(candidate.pitches, candidate.roles) if r == role]
             if not sec_pitches:
                 return False
             if not any(secondary_ok(p, candidate.pitches) for p in sec_pitches):
+                if relax_any_branch and self.policy.instrument == "guitar":
+                    continue
                 return False
         return True
 
     def _select(self, candidates, prev_cand, prev_chord, chord, policy, center, drift_free, diag):
         prev_midi = prev_cand.pitches if prev_cand is not None else None
+        from pcg_backend import pcg_native, use_native
+        if use_native():
+            from .types import DEGREE_RANK
+            role_to_idx = dict(DEGREE_RANK)
+            if all(all(r in role_to_idx for r in c.roles) for c in candidates):
+                trans_bonus = (
+                    transformation_bonus(prev_chord, chord, policy.plr_bonus)
+                    if (prev_midi is not None and prev_chord is not None)
+                    else 0.0
+                )
+                req_voices = int(self.ctx.get("_selected_tone_count", len(candidates[0].pitches) if candidates else 0))
+                costs = pcg_native.compute_select_base_costs(
+                    [c.pitches for c in candidates],
+                    [[role_to_idx[r] for r in c.roles] for c in candidates],
+                    list(prev_midi or ()),
+                    prev_chord is not None,
+                    float(policy.w_vl),
+                    float(policy.unmatched_penalty),
+                    float(trans_bonus),
+                    float(policy.w_drift),
+                    int(center),
+                    int(drift_free),
+                    float(policy.w_space),
+                    int(policy.extra.get("max_close_pairs", 2)),
+                    int(policy.extra.get("spacing_floor", 0)),
+                    int(policy.extra.get("spacing_floor_low", policy.extra.get("spacing_floor", 0))),
+                    req_voices,
+                    float(policy.extra.get("voice_excess_penalty", 1.0)),
+                    float(policy.extra.get("voice_excess_growth", 2.5)),
+                )
+                chord_type = chord.chord_type()
+                for idx, c in enumerate(candidates):
+                    sig = shape_signature(policy.voicer_id, c.pitches, self.signature_bands, None,
+                                          extra=c.meta.get("signature_extra", ()))
+                    costs[idx] += policy.w_div * self.diversity.penalty(chord_type, sig)
+                    costs[idx] += template_selection_penalty(c, chord, self.ctx, policy)
+                    if policy.role_penalty is not None:
+                        costs[idx] += policy.w_role * policy.role_penalty(c, prev_cand, self.ctx, policy)
+                chosen_idx = self._softmax_sample(costs, policy.tau)
+                diag["rank_chosen"] = sorted(range(len(costs)), key=lambda i: costs[i]).index(chosen_idx)
+                return candidates[chosen_idx]
+
         costs = []
         for c in candidates:
             cost = 0.0

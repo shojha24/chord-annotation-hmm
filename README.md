@@ -1,4 +1,40 @@
-# Probabilistic composition generator
+# Probabilistic Composition Generator
+
+Official dataset synthesis engine for the paper:
+
+> **Distribution-Shifted Synthetic Multitrack Pretraining for Large-Vocabulary Audio Chord Recognition**  
+> Sharabh Ojha (2026)  
+> 📄 [**Read the Paper (`paper/main.pdf`)**](paper/main.pdf) | 📦 [**arXiv Submission Bundle (`arxiv_submission.tar.gz`)**](arxiv_submission.tar.gz) | 🧠 [**Companion Model & Benchmark Repo (`ChordFormer-Artificial-Dataset-Benchmarking`)**](https://github.com/shojha24/ChordFormer-Artificial-Dataset-Benchmarking)
+
+---
+
+## Paper Overview & Codebase Mapping
+
+Audio chord recognition (ACR) models trained on human-annotated corpora face a persistent triadic performance plateau: canonical benchmarks concentrate over 80% of duration in major and minor triads, leaving rare triads (`sus2`, `sus4`, `dim`, `aug`) and upper tertian extensions (`7th`–`13th`) acoustically sample-starved.
+
+This repository implements the **Probabilistic Composition Generator** (Section 3 of the paper), which synthesizes the 5,000-track ($460.3\,\text{h}$) distribution-shifted multitrack audio corpus used for Sim-to-Real Conformer pretraining:
+
+| Paper Section | Methodological Component | Primary Codebase Modules |
+|---|---|---|
+| **§3.1 Distribution-Shifted Harmonic Sampling** | Empirical transition extraction from ChoCo (McGill Billboard, Isophonics, Weimar Jazz, iReal Pro), 3-stage Witten-Bell backoff + extension trie sampling, and rare-chord quota scheduling ($5{,}000$ tracks, $500{,}000$ events across 8 triad qualities and $7\text{th}$–$13\text{th}$ heads). | [`extract_distributions.py`](extract_distributions.py), [`chord_gen.py`](chord_gen.py), [`target_corpus_gen.py`](target_corpus_gen.py), [`tools/curate_target_corpus.py`](tools/curate_target_corpus.py) |
+| **§3.2 Symbolic Realization & Voicing Heuristics** | Instrument- and genre-specific polyphonic voicing across 6 policies (`pop-piano`, `pop-guitar`, `pop-synth`, `jazz-piano`, `jazz-guitar`, `jazz-synth`), physical $\le 4$-fret guitar constraints, Distinguishing Chord Tone (DCT) exposure, minimal voice-leading distance (Hungarian assignment) + Neo-Riemannian P/L/R bonuses, synchronized 4-track JFugue arrangement (`V0` chords, `V1` bass, `V2` melody, `V9` percussion), and micro-timing/velocity humanization. | [`voicing/`](voicing/README.md), [`chord_module.py`](chord_module.py), [`bass_module.py`](bass_module.py), [`melody_module.py`](melody_module.py), [`percussion_module.py`](percussion_module.py), [`render.py`](render.py), [`HumanizedMidiRenderer.java`](HumanizedMidiRenderer.java) |
+| **§3.3 Synthesis & Random-Mix Augmentation** | Multi-SoundFont FluidSynth stem rendering (`22,050 Hz` 16-bit FLAC), Bernoulli stem dropout (`cb`, `cbp`, `cbm`, `cbmp`, `naturalistic`), per-stem gain perturbation, FFmpeg acoustic conditioning, and frame-exact Harte `.lab` / manifest provenance verification. | [`audio_render.py`](audio_render.py), [`tools/project_condition_corpus.py`](tools/project_condition_corpus.py), [`instruments.py`](instruments.py), [`eda/validate_rendered_corpus.py`](eda/validate_rendered_corpus.py) |
+| **Paper Source & arXiv Package** | Modular LaTeX manuscript (`paper/`), vector figures (`paper/figures/`), benchmark tables (`paper/tables/`), flattened arXiv build (`build_arxiv/`), and automated packaging script. | [`paper/main.tex`](paper/main.tex), [`paper/main.pdf`](paper/main.pdf), [`build_arxiv/`](build_arxiv/), [`scripts/package_arxiv.sh`](scripts/package_arxiv.sh) |
+
+## Setup & Prerequisites
+
+1. **Python environment** (Python 3.10+):
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. **Java MIDI renderer** (required for `--stage midi` and `--stage audio` or standalone MIDI conversion):
+   - Install a JDK (`javac` and `java`).
+   - Place `jfugue-5.0.9.jar` in the repository root.
+3. **Audio synthesis & mixing** (required for `--stage audio` and `audio_render.py`):
+   - Install `fluidsynth` and `ffmpeg` on your system `PATH`.
+   - Supply one or more General MIDI `.sf2` SoundFont banks under `./soundfonts/` (e.g., `FluidR3_GM.sf2`, `MuseScore_General_Full.sf2`, `GeneralUser_GS.sf2`, `TimGM6mb.sf2`).
+
+---
 
 ## Purpose
 
@@ -54,6 +90,12 @@ HumanizedMidiRenderer.java
         |
         v
 MIDI files
+        |
+        v
+FluidSynth + ffmpeg
+        |
+        +--> role FLAC stems
+        +--> mixed FLAC audio
 ```
 
 The first two Python stages do not render audio. They create and sample
@@ -235,6 +277,120 @@ as the complement. The per-song `render_mode` values and aggregate
 are recorded in the manifest. Existing `pads` and `arpeggios` modes remain
 single-mode renders.
 
+Control the target percentage of corpus songs with audible percussion using
+`--percussion-percent`; it defaults to `70` to preserve the existing 70/30
+audible/silent split:
+
+```bash
+python render.py \
+  --in-dir ./gen/pop-rock-labels \
+  --out ./gen/percussion_scores.txt \
+  --mode pads \
+  --percussion-percent 85 \
+  --seed 7
+```
+
+The value must be between 0 and 100. Directory rendering uses the seeded
+percentage to select the nearest whole-song quota exactly, so a 30% request
+on 10 songs produces percussion on exactly 3 songs. A song outside the
+selected quota still gets a synchronized silent `V9` track. The requested
+percentage, target count, allocation mode, and realized count are recorded in
+the manifest; the legacy `percussion_inclusion_probability` field is retained
+as the requested fraction, while `percussion_selection_mode` identifies the
+exact-quota behavior. The Python directory API exposes the same control as
+`percussion_percent`; single-song rendering retains its seeded one-song
+inclusion behavior because no corpus quota exists.
+
+Enable the opt-in naturalistic melody layer with a deterministic corpus quota:
+
+```bash
+python render.py \
+  --in-dir ./gen/pop-rock-labels \
+  --out ./gen/melody_scores.txt \
+  --mode pads \
+  --melody-condition naturalistic \
+  --melody-percent 70 \
+  --melody-profile lead-high-sparse \
+  --seed 7
+```
+
+Naturalistic rendering adds a synchronized `V2` melody sidecar and records
+per-event source mapping, role, pitch-source, local-key diagnostics, and
+instrument-collapse provenance in the manifest. A song outside the exact
+melody quota receives a synchronized V2 rest track with
+`omission_reason=corpus_quota`. `--melody-percent 0` and
+`--melody-percent 100` are supported explicitly.
+
+### Reproducible sound-design stages
+
+The score manifest is a closed-world sound-design record: it identifies the
+selected roles, derived humanization seeds, reference render profile, source
+checksums, and explicitly records `audio_rendered: false` until an approved
+audio adapter is used. Generate one canonical all-role score first, then
+project condition views without regenerating the underlying song:
+
+```bash
+python render.py --in-dir ./gen/pop-rock-labels --out ./gen/all_roles.txt \
+  --seed 7 --melody-condition naturalistic --melody-percent 100 \
+  --percussion-percent 100
+
+python tools/project_condition_corpus.py \
+  --canonical ./gen/all_roles.txt \
+  --out-dir ./gen/conditions \
+  --conditions cb cbp cbm cbmp naturalistic \
+  --seed 7
+```
+
+Supported condition IDs are `cb`, `cbp`, `cbm`, `cbmp`, and `naturalistic`.
+Fixed condition views force only their declared V0/V1/V2/V9 role inclusion;
+the manifest retains each role's provenance and hash. The legacy
+`render.py --condition` option remains useful for a one-off direct render, but
+it is not the efficient matched-cohort projection path. To produce
+deterministic MIDI as a separately stoppable stage, use:
+
+```bash
+python render.py --in-dir ./gen/pop-rock-labels --out ./gen/scores.txt \
+  --seed 7 --stage midi --midi-output ./gen/midi
+```
+
+The MIDI stage compiles and invokes the project-owned `HumanizedMidiRenderer`
+with a seed derived from the render seed and song ordinal. It records each
+MIDI checksum in the manifest. Audio rendering is an explicit downstream
+stage. It uses FluidSynth with a user-supplied SoundFont and ffmpeg for
+lossless FLAC encoding and mixing:
+
+```bash
+python render.py --in-dir ./gen/pop-rock-labels --out ./gen/scores.txt \
+  --seed 7 --stage audio \
+  --midi-output ./gen/midi \
+  --audio-output ./gen/audio \
+  --soundfont ./soundfonts/reference.sf2
+```
+
+The audio stage converts the mixed and role score sidecars to MIDI, renders
+the chord, bass, melody, and percussion stems independently, applies the
+declared role gains and `reference-transparent-v1` loudness/true-peak policy,
+and writes one `mix.flac` plus retained role FLAC files under
+`./gen/audio/song_<ordinal>/`. The manifest records the SoundFont checksum,
+FluidSynth/ffmpeg versions, profile, stem checksums, mix checksum, and
+`audio_rendered: true`. Install `fluidsynth` and `ffmpeg` separately; the
+repository does not redistribute a SoundFont.
+
+For a MIDI-only manifest produced earlier, the same work is available as a
+standalone command:
+
+```bash
+python audio_render.py \
+  --manifest ./gen/scores.txt.manifest.json \
+  --midi-dir ./gen/midi \
+  --output-dir ./gen/audio \
+  --soundfont ./soundfonts/reference.sf2
+```
+
+Condition projections support `--stage audio` as well. Their projected MIDI
+already contains the declared role mask, so the projection audio stage writes
+the matched condition mix without regenerating symbolic material.
+
 Directory rendering requires an explicit integer `--seed` and accepts one or
 more `--in-dir` values. Each directory's source files are validated and
 sorted by numeric ID before rendering, so `song_10.json` follows
@@ -242,22 +398,25 @@ sorted by numeric ID before rendering, so `song_10.json` follows
 Malformed filenames, duplicate numeric IDs within one directory, and
 duplicate input directories fail the render.
 
-`render.py` combines three tracks for each song:
+`render.py` combines three accompaniment tracks for each song by default and
+adds a synchronized fourth track when naturalistic melody is enabled:
 
 - `chord_module.py` tries the renderer's six-voicer order, prioritizing the
   song's genre, and renders either voiced block chords or profile-driven
   arpeggios from those same selected voicings;
 - `bass_module.py` renders the generated bass pitch in a low register.
+- `melody_module.py` optionally renders a chord-conditioned monophonic
+  melody on voice `V2`.
 - `percussion_module.py` repeats a seeded kick, snare, and cymbal groove on
-  voice `V9` (the General MIDI percussion channel). Each song has a 70%
-  chance of audible percussion; the remaining 30% retain a synchronized
-  silent `V9` track. When percussion is audible, songs at 60–120 BPM have a
-  20% chance of a cut-time (double-time) feel, while songs at 121–180 BPM have
-  a 20% chance of a half-time feel. The selected feel is recorded in the
-  manifest.
+  voice `V9` (the General MIDI percussion channel). Each song has a configurable
+  chance of audible percussion, defaulting to 70%; the remaining songs retain
+  a synchronized silent `V9` track. When percussion is audible, songs at
+  60–120 BPM have a 20% chance of a cut-time (double-time) feel, while songs at
+  121–180 BPM have a 20% chance of a half-time feel. The selected feel and
+  inclusion result are recorded in the manifest.
 
-The output uses `START_SONG_N` and `END_SONG` markers. All three tracks use
-the chord duration timeline, so they remain synchronized. In arpeggio mode,
+The output uses `START_SONG_N` and `END_SONG` markers. All tracks use the
+chord duration timeline, so they remain synchronized. In arpeggio mode,
 each playable source event emits every selected V0 pitch exactly once on a
 profile-selected sixteenth or eighth-note grid. A pair of adjacent pitches may
 share an onset, and every arpeggiated note ends at the source-event boundary
@@ -296,6 +455,15 @@ Each failed fallback voicer is logged with its policy and failing chord before
 the next voicer is tried. If every policy fails, the raised error repeats the
 complete per-voicer failure list. A voicing failure stops the render; events
 are never silently skipped.
+
+Every directory render also writes synchronized role exports beside the mixed
+score. For `scores.txt`, the additional files are
+`scores_chords.txt`, `scores_bass.txt`, `scores_percussion.txt`, and the
+existing `scores.txt.manifest.json`. They contain the same
+`START_SONG_N`/`END_SONG` blocks and preserve the exact retained JFugue V0,
+V1, and V9 fragments. The manifest records the derived paths, voice mapping,
+complete-file SHA-256 hashes, output ordinals, and per-block hashes. Legacy
+manifests without `track_outputs` remain valid for mixed-only artifacts.
 
 Instrument programs are selected reproducibly when `--seed` is supplied.
 Chord tracks choose from the expanded role-aware catalog in `instruments.py`.
@@ -539,7 +707,7 @@ filtering, cost calculation, and probabilistic selection. See
 
 ## Score and JFugue rendering
 
-The planned rendering flow is:
+The rendering flow is:
 
 ```text
 Chord events
@@ -626,8 +794,9 @@ java -cp ".;jfugue-5.0.9.jar" HumanizedMidiRenderer `
   .\gen\pop_rock_scores.txt .\gen\midi_output
 ```
 
-The renderer writes one `.mid` file per `START_SONG_N` block. The Java step
-is implemented, but it is not automatically invoked by `render.py`.
+The renderer writes one `.mid` file per `START_SONG_N` block. The
+`render.py --stage midi` and `render.py --stage audio` paths invoke this
+renderer automatically.
 
 Do not treat a JFugue string as the source of chord semantics. The structured
 chord event and voiced MIDI data remain the source records.
@@ -645,14 +814,20 @@ The current responsibilities are:
 | `chord_module.py` | Select a voicer and render pad or arpeggio chord tracks |
 | `bass_module.py` | Render bass tracks |
 | `percussion_module.py` | Render optional voice-9 percussion tracks |
-| `render.py` | Combine tracks into JFugue score text and manifests |
+| `melody_module.py` | Generate opt-in chord-aware voice-2 melody tracks |
+| `render.py` | Combine tracks into score text, MIDI, and audio manifests |
+| `tools/project_condition_corpus.py` | Project matched role-dropout condition views (`cb`, `cbp`, `cbm`, `cbmp`, `naturalistic`) |
+| `audio_render.py` | Synthesize MIDI stems and mix lossless FLAC audio |
 | `eda/validate_rendered_corpus.py` | Validate manifest-paired rendered corpora |
 | `voicing/` | Select and realize MIDI voicings |
 | `HumanizedMidiRenderer.java` | Convert JFugue text to humanized MIDI |
+| `paper/` | Modular LaTeX source, vector figures, tables, and compiled manuscript (`paper/main.pdf`) |
+| `build_arxiv/` & `scripts/package_arxiv.sh` | Flattened arXiv staging directory and automated submission bundler (`arxiv_submission.tar.gz`) |
 | `old_src/` | Historical implementation and reference material |
 
-The Python pipeline produces score text, not final audio. Java converts the
-score text to MIDI; audio synthesis is a separate downstream step.
+The Python pipeline produces score text and can invoke the separate MIDI and
+audio stages. Java converts score text to MIDI; FluidSynth and ffmpeg produce
+the retained audio stems and mixes.
 
 ## Validation
 
@@ -678,12 +853,139 @@ The project has these known limits:
 
 - The Java renderer remains a proof of concept and is not invoked by
   `render.py`.
-- Melody tracks are yet to be generated.
+- Melody tracks are opt-in; use `--melody-condition naturalistic` to emit
+  synchronized V2 melody output and provenance.
 - Statistical distribution targets need larger calibration reports.
 - Extended guitar shapes use an explicit programmatic derivation because
   complete canonical coverage is not available in the reviewed sources.
 - A narrow pop-synth context can still fail on a dense major seventh,
   ninth, sharp-eleventh chord.
+- In `extract_distributions.py`, Harte chord parsing maps standalone 6ths
+  (`6`, `maj6`, `min6`) to `seventh="bb7"`, and drops conflicting tokens when
+  both a 6th and 7th occur in the same chord (e.g. `6(7)` or `7(6)`). Future
+  revisions should parse these into both a 7th (`seventh`) and a 13th
+  (`thirteenth`), allowing both degrees to populate the training distributions
+  and be sampled together during generation without competing for the same
+  7th slot.
 
-The next implementation step is to invoke the Java renderer from the score
-pipeline, if a single-command MIDI workflow is required.
+Future work includes richer room, EQ, dynamics, and audio QA profiles, enforcing per-fold training-split isolation when extracting ChoCo transition tables (`extract_distributions.py`) and calibrating class quotas, ablating loss-reweighting schedules, tuning quota proportions for lagging degrees (`1`, `7`, `13`), and integrating differentiable synthesis (DDSP).
+
+## Reproducing the Paper Corpus & Benchmark Tables (Tables 1 & 2)
+
+To reproduce the 5,000-track ($460.3\,\text{h}$) synthetic pretraining corpus and the 5-fold cross-validated evaluations reported in **Table 1** (6-head macro recall & $F_1$), **Table 2** (MIREX/WCSR), and **Figure 2**:
+
+1. **Synthesize the 5,000-song progression & multitrack audio corpus (this repository):**
+   ```bash
+   # 1. Extract empirical progression count tables from normalized ChoCo JAMS
+   python extract_distributions.py --data-root ./data_normalized --out-dir ./distributions
+
+   # 2. Sample 2,500 natural + 2,500 quota-scheduled progressions (500,000 events, seed 42)
+   python chord_gen.py --random-genre --songs 2500 --num 100 --seed 42 --dist-dir ./distributions
+   python target_corpus_gen.py --target-events 250000 --target-songs 1250 --debug --seed 42 --dist-dir ./distributions
+
+   # 3. Render synchronized 4-stem JFugue scores, humanized MIDI, and random-mix conditioned FLAC audio
+   python render.py \
+     --in-dir ./gen/jazz-labels --in-dir ./gen/pop-rock-labels \
+     --in-dir ./gen/target-jazz-labels --in-dir ./gen/target-pop-rock-labels \
+     --out ./gen/corpus_5000.txt --mode mixed --pad-percent 70 --arpeggio-percent 30 \
+     --melody-condition naturalistic --melody-percent 100 --percussion-percent 100 --seed 42
+   python tools/project_condition_corpus.py \
+     --canonical ./gen/corpus_5000.txt --out-dir ./gen/conditions \
+     --conditions cb cbp cbm cbmp naturalistic --seed 42
+   ```
+2. **Run CQT extraction, Stage 1 synthetic pretraining, Stage 2 5-fold real finetuning, and Table 1 / Table 2 evaluation** in the companion benchmark repository ([`ChordFormer-Artificial-Dataset-Benchmarking`](https://github.com/shojha24/ChordFormer-Artificial-Dataset-Benchmarking)):
+   ```bash
+   # Stage 1: Synthetic Pretraining (7 epochs on 5,000 synthetic tracks, seed 42)
+   python pretrain_synthetic.py --config configs/pretrain_synthetic.yaml --seed 42
+
+   # Control Baseline (24 epochs/fold from scratch on splits s0..s4, seed 20190326)
+   for fold in 0 1 2 3 4; do
+     python train_real_fold.py --fold $fold --seed 20190326
+   done
+
+   # Stage 2: Sim-to-Real Curriculum Finetuning (s_lr=[0.2, 0.5, 1.0], rho_min=0.10)
+   for fold in 0 1 2 3 4; do
+     python finetune_real_fold.py --fold $fold --pretrained checkpoints/pretrain_synthetic.pt --seed 20190326
+   done
+
+   # Evaluate 5-fold Head-Wise Recall/F1 (Table 1, tau_crf=2.0) and WCSR/MIREX (Table 2, tau_crf=30.0)
+   python evaluate_folds.py --tau-head 2.0 --tau-mirex 30.0
+   ```
+
+## Building the Paper & arXiv Bundle
+
+To compile the manuscript (`paper/main.pdf`) from the modular LaTeX sources:
+
+```bash
+cd paper
+pdflatex -interaction=nonstopmode main.tex
+bibtex main
+pdflatex -interaction=nonstopmode main.tex
+pdflatex -interaction=nonstopmode main.tex
+```
+
+To flatten `paper/main.tex` into `build_arxiv/` and regenerate `arxiv_submission.tar.gz`:
+
+```bash
+bash scripts/package_arxiv.sh
+```
+
+## Citation & Required Benchmark References
+
+If you use the Probabilistic Composition Generator, the synthetic multitrack corpus, or our pretrained models in your research, please cite our paper as well as the foundational ChordFormer and structured chord decomposition works used in our benchmarking pipeline:
+
+```bibtex
+@article{ojha2026distribution,
+  author  = {Ojha, Sharabh},
+  title   = {Distribution-Shifted Synthetic Multitrack Pretraining for Large-Vocabulary Audio Chord Recognition},
+  journal = {arXiv preprint},
+  year    = {2026}
+}
+
+@article{akram2025chordformer,
+  author  = {Akram, Muhammad Waseem and Dettori, Stefano and Colla, Valentina and Buttazzo, Giorgio Carlo},
+  journal = {IEEE Transactions on Audio, Speech and Language Processing},
+  title   = {{ChordFormer}: A Conformer-Based Architecture for Large-Vocabulary Audio Chord Recognition},
+  year    = {2026},
+  volume  = {34},
+  pages   = {581--595},
+  doi     = {10.1109/TASLPRO.2025.3646468}
+}
+
+@inproceedings{jiang2019large,
+  author    = {Jiang, Junyan and Chen, Ke and Li, Wei and Xia, Gus},
+  title     = {Large-Vocabulary Chord Transcription via Chord Structure Decomposition},
+  booktitle = {Proceedings of the 20th International Society for Music Information Retrieval Conference (ISMIR)},
+  year      = {2019},
+  pages     = {644--651}
+}
+
+@article{deberardinis2023choco,
+  author    = {de Berardinis, Jacopo and Mero{\~n}o-Pe{\~n}uela, Albert and Poltronieri, Andrea and Presutti, Valentina},
+  title     = {{ChoCo}: a Chord Corpus and a Data Transformation Workflow for Musical Harmony Knowledge Graphs},
+  journal   = {Scientific Data},
+  volume    = {10},
+  number    = {1},
+  pages     = {641},
+  year      = {2023},
+  publisher = {Nature Publishing Group},
+  doi       = {10.1038/s41597-023-02410-w}
+}
+```
+
+## Dataset Licensing & Attribution
+
+- **Repository Code (`LICENSE`):** All original source code in this repository is released under the [MIT License](LICENSE).
+- **Normalized JAMS Annotations (`data_normalized/`) & Extracted Transition Tables (`distributions/`):**
+  The symbolic chord progressions in `data_normalized/` and the derived n-gram count tables in `distributions/` are adapted from four subsets of the **[ChoCo](https://github.com/smashub/choco)** corpus aggregator (de Berardinis et al., *Scientific Data* 2023, [DOI: 10.1038/s41597-023-02410-w](https://doi.org/10.1038/s41597-023-02410-w)), all four of which are released under **[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)** (ChoCo Table 8):
+  1. **McGill Billboard (`data_normalized/billboard`)** — Curated by J. A. Burgoyne et al. (ISMIR 2011); original release: **CC0 1.0 Public Domain**, redistributed via ChoCo under **CC BY 4.0**.
+  2. **OMRAS2 / Isophonics (`data_normalized/isophonics`)** — Curated by M. Mauch et al. (ISMIR 2009); author-confirmed redistribution via ChoCo under **CC BY 4.0**.
+  3. **Weimar Jazz Database (`data_normalized/weimar-jazz`)** — Curated by the Jazzomat Research Project, M. Pfleiderer et al. (2017); original release: **ODbL 1.0**, redistributed via ChoCo under **CC BY 4.0**.
+  4. **iReal Pro (`data_normalized/ireal-pro`)** — Community lead-sheet chord progressions ([https://www.irealpro.com](https://www.irealpro.com)); original status: **public domain** chord sequences, redistributed via ChoCo under **CC BY 4.0**.
+  - *Modification notice (per CC BY 4.0 §3(a)(1)(B)):* The ChoCo JAMS files in `data_normalized/` were filtered and normalized into canonical Harte chord syntax, and `extract_distributions.py` aggregated them into the genre-conditioned unigram/bigram/trigram backbone, bass, and extension trie tables in `distributions/`.
+- **External SoundFont (`.sf2`) Banks (Not Redistributed in This Repository):**
+  This repository does **not** host or redistribute any `.sf2` SoundFont binaries or pre-rendered audio files; users supply SoundFonts locally at render time. The four General MIDI banks referenced in Section 3.3 carry the following upstream licenses:
+  1. **`FluidR3_GM.sf2`** (Frank Wen) — **MIT License**.
+  2. **`MuseScore_General_Full.sf2`** (S. Christian Collins / MuseScore) — **MIT License**.
+  3. **`GeneralUser_GS.sf2`** (S. Christian Collins) — **GeneralUser GS License v2.0** (permissive; explicitly permits commercial and non-commercial redistribution of rendered audio recordings).
+  4. **`TimGM6mb.sf2`** (Tim Brechbill; distributed via Debian/Ubuntu `timgm6mb-soundfont`) — **GNU GPL v2.0** (without an explicit font/sample exception). *Note on redistribution:* If you plan to publicly redistribute rendered audio waveforms or derived spectrograms under a non-GPL license, verify whether GPL-2.0 copyleft terms apply to `TimGM6mb.sf2` outputs in your jurisdiction, or restrict `--soundfont` rendering to the MIT/permissive banks (`FluidR3_GM.sf2`, `MuseScore_General_Full.sf2`, `GeneralUser_GS.sf2`).

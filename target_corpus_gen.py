@@ -41,6 +41,8 @@ from chord_gen import (
     walk_extension_trie,
     weighted_choice,
 )
+from bass_module import slice_chord_events
+from voicing.types import TRIAD_THIRD_FIFTH
 
 VOICER_FAMILIES = ("piano", "guitar", "synth")
 GUITAR_MAX_ACTIVE_EXTENSIONS = 2
@@ -48,9 +50,10 @@ GUITAR_MAX_ACTIVE_EXTENSIONS = 2
 # §08 corpus and minimum-coverage targets. Natural events count toward these
 # minimums; only the remaining deficit is eligible for targeted sampling.
 TARGET_TOTAL_EVENTS = 250_000
+DEFAULT_POP_ROCK_RATIO = 0.70
 TARGET_EVENTS_BY_GENRE: Dict[str, int] = {
-    "jazz": 125_000,
-    "pop_rock": 125_000,
+    "pop_rock": 175_000,
+    "jazz": 75_000,
 }
 TARGET_LABEL_DIRS: Dict[str, str] = {
     genre: f"target-{directory}"
@@ -58,51 +61,63 @@ TARGET_LABEL_DIRS: Dict[str, str] = {
 }
 RARE_TRIAD_TARGETS: Dict[str, Dict[str, int]] = {
     "jazz": {
-        "sus2": 1_000,
-        "augmented": 1_500,
-        "diminished": 5_000,
+        "sus2": 1_200,
+        "augmented": 1_200,
+        "diminished": 3_500,
         "1": 0,
-        "5": 1_000,
-        "sus4": 3_000,
+        "5": 800,
+        "sus4": 2_500,
     },
     "pop_rock": {
-        "sus2": 1_000,
-        "augmented": 750,
-        "diminished": 1_500,
-        "1": 2_000,
-        "5": 2_500,
-        "sus4": 3_000,
+        "sus2": 7_000,
+        "augmented": 1_200,
+        "diminished": 2_500,
+        "1": 3_000,
+        "5": 4_500,
+        "sus4": 6_000,
     },
 }
 RARE_EXTENSION_TARGETS: Dict[str, Dict[str, int]] = {
     "jazz": {
-        "b9": 3_500,
-        "#9": 1_000,
-        "11": 2_500,
-        "#11": 2_000,
+        "b7": 40_000,
+        "b9": 2_000,
+        "#9": 1_500,
+        "11": 2_000,
+        "#11": 1_500,
         "13": 1_500,
-        "b13": 1_000,
+        "b13": 1_500,
     },
     "pop_rock": {
-        "b9": 200,
-        "#9": 750,
-        "11": 1_250,
-        "#11": 200,
-        "13": 500,
-        "b13": 150,
+        "b7": 90_000,
+        "b9": 700,
+        "#9": 4_000,
+        "11": 2_500,
+        "#11": 1_000,
+        "13": 1_200,
+        "b13": 1_200,
     },
 }
 DENSE_EXTENSION_TARGETS: Dict[str, Dict[int, int]] = {
-    genre: {2: 15_000, 3: 3_000, 4: 1_000}
-    for genre in VALID_GENRES
+    "pop_rock": {2: 15_000, 3: 3_000, 4: 800},
+    "jazz": {2: 15_000, 3: 3_000, 4: 1_000},
 }
 EXTENSION_TARGET_SLOTS = {
+    "b7": "seventh",
+    "7": "seventh",
+    "bb7": "seventh",
     "b9": "ninth",
     "#9": "ninth",
     "11": "eleventh",
     "#11": "eleventh",
     "13": "thirteenth",
     "b13": "thirteenth",
+}
+
+ALTERED_EXTENSION_PREFERRED_7TH: Dict[str, Tuple[str, ...]] = {
+    "#9": ("b7",),
+    "b9": ("b7",),
+    "b13": ("b7",),
+    "#11": ("b7", "7"),
 }
 
 
@@ -245,6 +260,14 @@ def walk_extension_trie_target(
                     maximum_active,
                 )
             }
+            if depth == 0 and target_value in ALTERED_EXTENSION_PREFERRED_7TH:
+                preferred = ALTERED_EXTENSION_PREFERRED_7TH[target_value]
+                pref_dist = {
+                    child: prob for child, prob in dist.items()
+                    if child in preferred
+                }
+                if pref_dist:
+                    dist = pref_dist
         else:
             dist = {
                 child: probability
@@ -316,32 +339,47 @@ class GenerationQuota:
             raise ValueError(f"Unknown extension target(s): {sorted(unknown)}")
 
     @classmethod
-    def for_genre(cls, genre: str, total_events: int) -> "GenerationQuota":
+    def for_genre(
+        cls,
+        genre: str,
+        total_events: int,
+        triad_target_scale: float = 1.0,
+    ) -> "GenerationQuota":
         """Create the §08 targets, proportionally scaled for smaller tests."""
         if genre not in VALID_GENRES:
             raise ValueError(f"genre must be one of {VALID_GENRES}, got {genre!r}")
         if total_events <= 0:
             raise ValueError("total_events must be positive")
+        if triad_target_scale <= 0:
+            raise ValueError("triad_target_scale must be positive")
         reference_events = TARGET_EVENTS_BY_GENRE[genre]
 
-        def scaled(source: Dict[str, int]) -> Dict[str, int]:
+        def scaled(source: Dict[str, int], scale: float = 1.0) -> Dict[str, int]:
             return {
                 key: (
-                    value
-                    if total_events >= reference_events
-                    else (value * total_events + reference_events - 1)
-                    // reference_events
+                    max(1, int(round((value * scale * total_events + reference_events // 2) // reference_events)))
+                    if total_events >= 500 or int(round((value * scale * total_events) / reference_events)) > 0
+                    else int(round((value * scale * total_events) / reference_events))
                 )
                 for key, value in source.items()
                 if value > 0
             }
 
+        ext_targets = scaled(RARE_EXTENSION_TARGETS[genre])
+        max_target_ratio = (
+            max(ext_targets.values()) / total_events
+            if ext_targets and total_events > 0
+            else 0.0
+        )
+        min_spacing = 1 if max_target_ratio > 0.35 else 2
+
         return cls(
             genre=genre,
             total_events=total_events,
-            triad_targets=scaled(RARE_TRIAD_TARGETS[genre]),
-            extension_targets=scaled(RARE_EXTENSION_TARGETS[genre]),
+            triad_targets=scaled(RARE_TRIAD_TARGETS[genre], scale=triad_target_scale),
+            extension_targets=ext_targets,
             dense_targets=scaled(DENSE_EXTENSION_TARGETS[genre]),
+            min_target_spacing=min_spacing,
         )
 
     def remaining(self, kind: str, key: str) -> int:
@@ -398,7 +436,7 @@ class GenerationQuota:
         return self.position - self.last_target_position >= self.min_target_spacing
 
     def mark_target(self) -> None:
-        self.last_target_position = self.position
+        self.last_target_position = max(0, self.position - 1)
 
     def record(
         self,
@@ -472,6 +510,7 @@ class TargetChordGenerator(ChordGenerator):
         self,
         *args,
         instrument_profile: Optional[str] = None,
+        sustained_inversion_rate: float = 0.10,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -480,14 +519,21 @@ class TargetChordGenerator(ChordGenerator):
                 f"instrument_profile must be one of {VOICER_FAMILIES} or None"
             )
         self.instrument_profile = instrument_profile
+        self.sustained_inversion_rate = float(sustained_inversion_rate)
         self._target_trie_cache: Dict[Tuple[str, str], Optional[dict]] = {}
         self._dense_trie_cache: Dict[Tuple[str, int], Optional[dict]] = {}
         self._reachable_states_cache: Optional[set] = None
+        self._state_parts: Dict[str, Tuple[str, str]] = {
+            s: tuple(s.rsplit("_", 1)) for s in self.stage1["level0"]["counts"]  # type: ignore[misc]
+        }
+        self._stage1_dist_cache: Dict[Tuple[Optional[str], Optional[str]], Dict[str, float]] = {}
+        self._stage2_dist_cache: Dict[Tuple[str, Optional[str]], Dict[str, float]] = {}
 
     def write_song(
         self,
         path: str,
         events: Optional[List[dict]] = None,
+        cohort: Optional[str] = None,
     ) -> None:
         """Write a target song and preserve its voicer-family metadata."""
         if events is None:
@@ -502,6 +548,8 @@ class TargetChordGenerator(ChordGenerator):
             ),
             "chords": events,
         }
+        if cohort is not None:
+            payload["cohort"] = cohort
         if self.instrument_profile is not None:
             payload["voicer_family"] = self.instrument_profile
         if any(event.get("is_no_chord", event.get("harte") == "N") for event in events):
@@ -517,7 +565,7 @@ class TargetChordGenerator(ChordGenerator):
         target_value: str,
     ) -> Optional[dict]:
         """Find the narrowest trie that attests a requested extension."""
-        if triad in ("1", "5"):
+        if triad in ("1", "5") or (triad == "augmented" and target_value == "b13"):
             return None
 
         cache_key = (state, target_value)
@@ -625,7 +673,7 @@ class TargetChordGenerator(ChordGenerator):
         }
 
         def target_root_count(state: str) -> int:
-            root, triad = state.rsplit("_", 1)
+            root, triad = self._state_parts.get(state) or state.rsplit("_", 1)
             return quota.triad_target_root_counts.get(triad, {}).get(root, 0)
 
         def state_weight(state: str, root_count: Optional[int] = None) -> float:
@@ -637,32 +685,35 @@ class TargetChordGenerator(ChordGenerator):
                 / (1.0 + root_count)
             )
 
+        l1_counts_all = self.stage1["level1"]["counts"]
         triad_paths = []
-        for target_state in dist1:
-            if target_state.rsplit("_", 1)[1] not in due_triads:
+        for target_state, d1_val in dist1.items():
+            root_t, triad_t = self._state_parts.get(target_state) or target_state.rsplit("_", 1)
+            if triad_t not in due_triads:
                 continue
-            root_count = target_root_count(target_state)
-            direct_weight = state_weight(target_state, root_count)
-            if target_state in local_counts and direct_weight > 0:
-                triad_paths.append(
-                    (target_state, None, target_state, root_count, direct_weight)
-                )
+            root_count = quota.triad_target_root_counts.get(triad_t, {}).get(root_t, 0)
+            lc_t = local_counts.get(target_state, 0)
+            if lc_t > 0:
+                direct_weight = d1_val * lc_t / (1.0 + root_count)
+                if direct_weight > 0:
+                    triad_paths.append(
+                        (target_state, None, target_state, root_count, direct_weight)
+                    )
 
             if quota.position + 1 >= quota.total_events:
                 continue
+            denom = 1.0 + root_count
             for bridge, bridge_count in local_counts.items():
                 if bridge == target_state:
                     continue
-                edge_count = self.stage1["level1"]["counts"].get(
-                    bridge, {}
-                ).get(target_state, 0)
+                edge_count = l1_counts_all.get(bridge, {}).get(target_state, 0)
                 if edge_count <= 0:
                     continue
                 bridge_weight = (
                     dist1.get(bridge, 0.0)
                     * bridge_count
                     * edge_count
-                    / (1.0 + root_count)
+                    / denom
                 )
                 if bridge_weight > 0:
                     triad_paths.append(
@@ -702,15 +753,15 @@ class TargetChordGenerator(ChordGenerator):
             chosen_state, pending_target, _target, _root_count, _weight = chosen_path
             return chosen_state, pending_target is None, pending_target
 
-        due_extensions = (
-            []
-            if self.instrument_profile == "guitar"
-            else [
-                value
-                for value in quota.extension_targets
-                if quota.is_due("extension", value)
-            ]
-        )
+        due_extensions = [
+            value
+            for value in quota.extension_targets
+            if quota.is_due("extension", value)
+            and (
+                self.instrument_profile != "guitar"
+                or EXTENSION_TARGET_SLOTS[value] == "seventh"
+            )
+        ]
         due_dense = (
             []
             if self.instrument_profile == "guitar"
@@ -803,13 +854,17 @@ class TargetChordGenerator(ChordGenerator):
             quota is None
             or not quota.can_target()
             or triad in ("1", "5")
-            or self.instrument_profile == "guitar"
         ):
             return None
 
         candidates = []
         for value in quota.extension_targets:
             if not quota.is_due("extension", value):
+                continue
+            if (
+                self.instrument_profile == "guitar"
+                and EXTENSION_TARGET_SLOTS[value] != "seventh"
+            ):
                 continue
             trie = self._target_extension_trie(state, triad, value)
             if trie is None:
@@ -882,7 +937,11 @@ class TargetChordGenerator(ChordGenerator):
                     if len(state_hist.prev_states) >= 2
                     else None
                 )
-                dist1 = stage1_distribution(ctx1, ctx2, self.stage1, self.params)
+                s1_key = (ctx1, ctx2)
+                dist1 = self._stage1_dist_cache.get(s1_key)
+                if dist1 is None:
+                    dist1 = stage1_distribution(ctx1, ctx2, self.stage1, self.params)
+                    self._stage1_dist_cache[s1_key] = dist1
                 if not dist1:
                     chosen_state = self._first_state()
                     state_hist.pending_target_state = None
@@ -950,15 +1009,42 @@ class TargetChordGenerator(ChordGenerator):
             root_str, triad = chosen_state.rsplit("_", 1)
             root_interval = int(root_str)
 
+            duration_token = self.rng.choices(
+                list(self.duration_weights),
+                weights=list(self.duration_weights.values()),
+                k=1,
+            )[0]
+            duration_beats = DURATION_BEATS[duration_token]
+            duration_seconds = duration_beats * seconds_per_beat
+
             if triad in ("1", "5"):
                 bass_str = "0"
                 bass_interval = 0
             else:
-                dist2 = stage2_distribution(
-                    root_str, state_hist.bass_prev, self.stage2, self.params
-                )
-                bass_str = weighted_choice(dist2, self.rng) if dist2 else "0"
-                bass_interval = int(bass_str)
+                sustained_inversion = False
+                if getattr(self, "sustained_inversion_rate", 0.0) > 0 and duration_token in ("w", "h"):
+                    if self.rng.random() < self.sustained_inversion_rate:
+                        third_int, fifth_int = TRIAD_THIRD_FIFTH.get(triad, (None, None))
+                        if third_int is not None or fifth_int is not None:
+                            if self.rng.random() < 0.60 and third_int is not None:
+                                bass_interval = third_int
+                            elif fifth_int is not None:
+                                bass_interval = fifth_int
+                            else:
+                                bass_interval = third_int
+                            bass_str = str(bass_interval)
+                            sustained_inversion = True
+
+                if not sustained_inversion:
+                    s2_key = (root_str, state_hist.bass_prev)
+                    dist2 = self._stage2_dist_cache.get(s2_key)
+                    if dist2 is None:
+                        dist2 = stage2_distribution(
+                            root_str, state_hist.bass_prev, self.stage2, self.params
+                        )
+                        self._stage2_dist_cache[s2_key] = dist2
+                    bass_str = weighted_choice(dist2, self.rng) if dist2 else "0"
+                    bass_interval = int(bass_str)
 
             targeted_extension_value: Optional[str] = None
             targeted_dense = False
@@ -966,7 +1052,39 @@ class TargetChordGenerator(ChordGenerator):
                 seventh, ninth, eleventh, thirteenth = "N", "N", "N", "N"
             else:
                 target_tuple = None
-                if state_hist.pending_target_state is None:
+                dense_due = (
+                    self.instrument_profile != "guitar"
+                    and any(quota.dense_is_due(m) for m in quota.dense_targets)
+                ) if quota is not None else False
+                if dense_due:
+                    dense_target = self._target_dense_extension(
+                        chosen_state, triad, quota
+                    )
+                    if dense_target is not None:
+                        minimum_active, dense_trie = dense_target
+                        target_tuple = walk_extension_trie_density(
+                            dense_trie,
+                            bass_str,
+                            state_hist.ext_prev_str,
+                            minimum_active,
+                            self.params,
+                            self.rng,
+                        )
+                        if target_tuple is None and bass_str != "0":
+                            target_tuple = walk_extension_trie_density(
+                                dense_trie,
+                                "0",
+                                state_hist.ext_prev_str,
+                                minimum_active,
+                                self.params,
+                                self.rng,
+                            )
+                            if target_tuple is not None:
+                                bass_str = "0"
+                                bass_interval = 0
+                        targeted_dense = target_tuple is not None
+
+                if target_tuple is None:
                     target = self._target_extension(
                         chosen_state, triad, quota
                     )
@@ -982,22 +1100,48 @@ class TargetChordGenerator(ChordGenerator):
                             self.rng,
                             self._max_active_extensions(),
                         )
+                        if target_tuple is None and bass_str != "0":
+                            target_tuple = walk_extension_trie_target(
+                                target_trie,
+                                "0",
+                                state_hist.ext_prev_str,
+                                target_slot,
+                                target_value,
+                                self.params,
+                                self.rng,
+                                self._max_active_extensions(),
+                            )
+                            if target_tuple is not None:
+                                bass_str = "0"
+                                bass_interval = 0
 
-                    if target_tuple is None:
-                        dense_target = self._target_dense_extension(
-                            chosen_state, triad, quota
+                if target_tuple is None and not dense_due:
+                    dense_target = self._target_dense_extension(
+                        chosen_state, triad, quota
+                    )
+                    if dense_target is not None:
+                        minimum_active, dense_trie = dense_target
+                        target_tuple = walk_extension_trie_density(
+                            dense_trie,
+                            bass_str,
+                            state_hist.ext_prev_str,
+                            minimum_active,
+                            self.params,
+                            self.rng,
                         )
-                        if dense_target is not None:
-                            minimum_active, dense_trie = dense_target
+                        if target_tuple is None and bass_str != "0":
                             target_tuple = walk_extension_trie_density(
                                 dense_trie,
-                                bass_str,
+                                "0",
                                 state_hist.ext_prev_str,
                                 minimum_active,
                                 self.params,
                                 self.rng,
                             )
-                            targeted_dense = target_tuple is not None
+                            if target_tuple is not None:
+                                bass_str = "0"
+                                bass_interval = 0
+                        targeted_dense = target_tuple is not None
 
                 if target_tuple is not None:
                     seventh, ninth, eleventh, thirteenth = target_tuple
@@ -1029,13 +1173,6 @@ class TargetChordGenerator(ChordGenerator):
                 eleventh,
                 thirteenth,
             )
-            duration_token = self.rng.choices(
-                list(self.duration_weights),
-                weights=list(self.duration_weights.values()),
-                k=1,
-            )[0]
-            duration_beats = DURATION_BEATS[duration_token]
-            duration_seconds = duration_beats * seconds_per_beat
             time_start = current_time
             current_time += duration_seconds
 
@@ -1066,7 +1203,7 @@ class TargetChordGenerator(ChordGenerator):
                 )
                 if targeted_triad or targeted_extension_value or targeted_dense:
                     quota.mark_target()
-                    if state_hist.pending_target_state is None:
+                    if state_hist.pending_target_state is None and targeted_triad:
                         state_hist.require_observed_successor = True
 
             state_hist.prev_states.append(chosen_state)
@@ -1141,10 +1278,11 @@ class TargetChordGenerator(ChordGenerator):
 
 
 def generate_target_corpus(
-    events_per_genre: int = TARGET_EVENTS_BY_GENRE["jazz"],
+    events_per_genre: int = TARGET_EVENTS_BY_GENRE["pop_rock"],
     songs_per_genre: int = 100,
     *,
     events_by_genre: Optional[Dict[str, int]] = None,
+    songs_by_genre: Optional[Dict[str, int]] = None,
     tonic_pc: int | str = 0,
     bpm: int = 120,
     temperature: Optional[float] = None,
@@ -1159,12 +1297,23 @@ def generate_target_corpus(
     random_bpm_range: Tuple[int, int] = (60, 180),
     no_chord_rate: float = 0.01,
     no_chord_seed: int | None = None,
+    triad_target_scale: float = 1.0,
+    bimodal_natural_ratio: float = 0.0,
+    slice_inversions: bool = False,
+    sustained_inversion_rate: float = 0.10,
 ) -> Dict[str, List[List[dict]]]:
-    """Generate the quota-driven §08 corpus without mixing genre models."""
+    """Generate the quota-driven §08 corpus without mixing genre models.
+
+    When bimodal_natural_ratio > 0.0 (e.g. 0.60), the corpus is partitioned into
+    natural songs (cohort: 'natural', sampling from empirical distributions) and
+    targeted songs (cohort: 'targeted', quota-guided).
+    """
     if events_per_genre <= 0:
         raise ValueError("events_per_genre must be positive")
     if songs_per_genre <= 0:
         raise ValueError("songs_per_genre must be positive")
+    if not (0.0 <= bimodal_natural_ratio <= 1.0):
+        raise ValueError("bimodal_natural_ratio must be between 0.0 and 1.0 inclusive")
     if events_by_genre is None:
         events_by_genre = {
             genre: events_per_genre
@@ -1179,8 +1328,27 @@ def generate_target_corpus(
             )
         if any(value <= 0 for value in events_by_genre.values()):
             raise ValueError("events_by_genre values must be positive")
-    if any(value < songs_per_genre for value in events_by_genre.values()):
-        raise ValueError("each genre event budget must be at least songs_per_genre")
+
+    if songs_by_genre is None:
+        songs_by_genre = {
+            genre: songs_per_genre
+            for genre in VALID_GENRES
+        }
+    else:
+        unknown_songs = set(songs_by_genre) - set(VALID_GENRES)
+        missing_songs = set(VALID_GENRES) - set(songs_by_genre)
+        if unknown_songs or missing_songs:
+            raise ValueError(
+                f"songs_by_genre must contain exactly {VALID_GENRES}"
+            )
+        if any(value <= 0 for value in songs_by_genre.values()):
+            raise ValueError("songs_by_genre values must be positive")
+
+    for genre in VALID_GENRES:
+        if events_by_genre[genre] < songs_by_genre[genre]:
+            raise ValueError(
+                f"event budget for {genre} ({events_by_genre[genre]}) must be at least song count ({songs_by_genre[genre]})"
+            )
     bpm_lo, bpm_hi = random_bpm_range
     if bpm_lo > bpm_hi:
         bpm_lo, bpm_hi = bpm_hi, bpm_lo
@@ -1197,10 +1365,14 @@ def generate_target_corpus(
     result: Dict[str, List[List[dict]]] = {}
     for genre_index, genre in enumerate(VALID_GENRES):
         event_budget = events_by_genre[genre]
-        quota = GenerationQuota.for_genre(genre, event_budget)
+        num_songs = songs_by_genre[genre]
+
+        num_natural = int(round(num_songs * bimodal_natural_ratio))
+        num_targeted = num_songs - num_natural
+
         song_profiles = [
             VOICER_FAMILIES[index % len(VOICER_FAMILIES)]
-            for index in range(songs_per_genre)
+            for index in range(num_songs)
         ]
         generator_params = (
             GenParams(**vars(params)) if params is not None else GenParams()
@@ -1213,7 +1385,7 @@ def generate_target_corpus(
         generator = TargetChordGenerator(
             genre=genre,
             tonic_pc=tonic_pc,
-            num_chords=event_budget // songs_per_genre,
+            num_chords=event_budget // num_songs,
             temperature=temperature,
             self_transition_discount=self_transition_discount,
             seed=genre_seed,
@@ -1221,6 +1393,7 @@ def generate_target_corpus(
             bpm=bpm,
             params=generator_params,
             duration_weights=duration_weights,
+            sustained_inversion_rate=sustained_inversion_rate,
         )
         property_seed = (
             genre_seed + 7_919
@@ -1229,38 +1402,114 @@ def generate_target_corpus(
         )
         property_rng = random.Random(property_seed)
         song_tonics = (
-            [property_rng.randint(0, 11) for _ in range(songs_per_genre)]
+            [property_rng.randint(0, 11) for _ in range(num_songs)]
             if random_tonic
             else None
         )
         song_bpms = (
             [
                 property_rng.randint(bpm_lo, bpm_hi)
-                for _ in range(songs_per_genre)
+                for _ in range(num_songs)
             ]
             if random_bpm
             else None
         )
-        songs = generator.generate_batch(
-            songs_per_genre,
-            event_budget,
-            quota=quota,
-            song_tonics=song_tonics,
-            song_bpms=song_bpms,
-            song_profiles=song_profiles,
-        )
-        if not quota.meets_targets():
-            raise RuntimeError(
-                f"Could not meet {genre} generation targets: {quota.deficits()}"
+
+        songs: List[List[dict]] = []
+        cohort_labels: List[str] = []
+
+        if num_natural == 0:
+            # Entire corpus is targeted
+            quota = GenerationQuota.for_genre(
+                genre, event_budget, triad_target_scale=triad_target_scale
             )
+            songs = generator.generate_batch(
+                num_songs,
+                event_budget,
+                quota=quota,
+                song_tonics=song_tonics,
+                song_bpms=song_bpms,
+                song_profiles=song_profiles,
+            )
+            if not quota.meets_targets():
+                raise RuntimeError(
+                    f"Could not meet {genre} generation targets: {quota.deficits()}"
+                )
+            cohort_labels = ["targeted"] * num_songs
+        elif num_targeted == 0:
+            # Entire corpus is natural
+            songs = generator.generate_batch(
+                num_songs,
+                event_budget,
+                quota=None,
+                song_tonics=song_tonics,
+                song_bpms=song_bpms,
+                song_profiles=song_profiles,
+            )
+            cohort_labels = ["natural"] * num_songs
+        else:
+            # Bimodal split
+            natural_budget = int(round(event_budget * (num_natural / num_songs)))
+            targeted_budget = event_budget - natural_budget
+
+            # Generate natural cohort first (unconstrained)
+            natural_songs = generator.generate_batch(
+                num_natural,
+                natural_budget,
+                quota=None,
+                song_tonics=song_tonics[:num_natural] if song_tonics else None,
+                song_bpms=song_bpms[:num_natural] if song_bpms else None,
+                song_profiles=song_profiles[:num_natural],
+            )
+
+            # Quota for targeted cohort: accounts for targets scaled to targeted_budget
+            quota = GenerationQuota.for_genre(
+                genre, targeted_budget, triad_target_scale=triad_target_scale
+            )
+            # Count any targets naturally produced by the natural cohort towards quotas
+            for song in natural_songs:
+                for event in song:
+                    triad = str(event["triad"])
+                    if triad in quota.triad_targets:
+                        quota.triad_targets[triad] = max(0, quota.triad_targets[triad] - 1)
+                    for slot in EXT_SLOTS:
+                        val = str(event[slot])
+                        if val in quota.extension_targets:
+                            quota.extension_targets[val] = max(0, quota.extension_targets[val] - 1)
+                    active_count = sum(str(event[s]) != "N" for s in EXT_SLOTS)
+                    for min_act in quota.dense_targets:
+                        if active_count >= min_act:
+                            quota.dense_targets[min_act] = max(0, quota.dense_targets[min_act] - 1)
+            max_rem_ratio = (
+                max(quota.extension_targets.values()) / quota.total_events
+                if quota.extension_targets and quota.total_events > 0
+                else 0.0
+            )
+            quota.min_target_spacing = 1 if max_rem_ratio > 0.35 else 2
+
+            # Generate targeted cohort second (quota-constrained)
+            targeted_songs = generator.generate_batch(
+                num_targeted,
+                targeted_budget,
+                quota=quota,
+                song_tonics=song_tonics[num_natural:] if song_tonics else None,
+                song_bpms=song_bpms[num_natural:] if song_bpms else None,
+                song_profiles=song_profiles[num_natural:],
+            )
+            if not quota.meets_targets():
+                raise RuntimeError(
+                    f"Could not meet {genre} generation targets for targeted cohort: {quota.deficits()}"
+                )
+            songs = natural_songs + targeted_songs
+            cohort_labels = ["natural"] * num_natural + ["targeted"] * num_targeted
+
         songs = apply_no_chord_filter(
             songs,
             rate=no_chord_rate,
             mode="exact",
             seed=no_chord_seed if no_chord_seed is not None else genre_seed,
         )
-        result[genre] = songs
-
+        final_songs = []
         if output_dirs is not None:
             for index, events in enumerate(songs):
                 if song_tonics is not None:
@@ -1268,10 +1517,43 @@ def generate_target_corpus(
                 if song_bpms is not None:
                     generator.bpm = song_bpms[index]
                 generator.instrument_profile = song_profiles[index]
-                generator.write_song(
-                    os.path.join(output_dirs[genre], f"song_{index}.json"),
-                    events,
+                song_path = os.path.join(output_dirs[genre], f"song_{index}.json")
+                if slice_inversions:
+                    slicing_seed = (
+                        genre_seed + 19_841 + index
+                        if genre_seed is not None
+                        else None
+                    )
+                    events_to_write = slice_chord_events(
+                        events,
+                        genre=genre,
+                        tonic_pc=generator.tonic_pc,
+                        bpm=generator.bpm,
+                        seed=slicing_seed,
+                    )
+                else:
+                    events_to_write = events
+                final_songs.append(events_to_write)
+                generator.write_song(song_path, events_to_write, cohort=cohort_labels[index])
+        elif slice_inversions:
+            for index, events in enumerate(songs):
+                slicing_seed = (
+                    genre_seed + 19_841 + index
+                    if genre_seed is not None
+                    else None
                 )
+                events_to_write = slice_chord_events(
+                    events,
+                    genre=genre,
+                    tonic_pc=song_tonics[index] if song_tonics is not None else generator.tonic_pc,
+                    bpm=song_bpms[index] if song_bpms is not None else generator.bpm,
+                    seed=slicing_seed,
+                )
+                final_songs.append(events_to_write)
+        else:
+            final_songs = songs
+
+        result[genre] = final_songs
 
     return result
 
@@ -1300,7 +1582,19 @@ def parse_args():
         dest="target_songs",
         type=int,
         default=100,
-        help="Songs per genre.",
+        help="Songs per genre (used when --total-songs is not specified).",
+    )
+    parser.add_argument(
+        "--total-songs",
+        type=int,
+        default=None,
+        help="Total songs across genres; split according to --pop-rock-ratio.",
+    )
+    parser.add_argument(
+        "--pop-rock-ratio",
+        type=float,
+        default=DEFAULT_POP_ROCK_RATIO,
+        help="Proportion of total events and songs allocated to pop/rock (default 0.70).",
     )
     parser.add_argument(
         "--tonic",
@@ -1326,17 +1620,53 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--no-chord-rate", type=float, default=0.01)
     parser.add_argument("--no-chord-off", action="store_true")
+    parser.add_argument(
+        "--triad-target-scale",
+        type=float,
+        default=2.5,
+        help="Scaling factor for rare triad targets (sus2, sus4, diminished, augmented). Default 2.5 to increase rare triad density and reduce plain major chord dominance while preserving rare extension quotas.",
+    )
+    parser.add_argument(
+        "--bimodal-natural-ratio",
+        type=float,
+        default=0.60,
+        help="Proportion of corpus generated from empirical distributions without quota targeting (cohort: 'natural'). Remaining proportion is quota-targeted (cohort: 'targeted'). Default: 0.60 (60/40 split).",
+    )
+    parser.add_argument(
+        "--slice-inversions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sub-measure inversion slicing for basslines (Spec 17). Default: True.",
+    )
+    parser.add_argument(
+        "--sustained-inversion-rate",
+        type=float,
+        default=0.10,
+        help="Probability of sustained first (/3) or second (/5) inversion chords on whole/half note durations (Spec 18 §3.2). Default: 0.10.",
+    )
     parser.add_argument("--dist-dir", default=_DEFAULT_DIST_DIR)
     parser.add_argument(
         "--out-dir",
         default=None,
         help="Parent directory for jazz-labels and pop-rock-labels; defaults to gen/target-*.",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "native", "python"),
+        default=None,
+        help="Execution backend (auto, native, python).",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    from pcg_backend import backend_override
+    with backend_override(args.backend):
+        _main_impl(args)
+
+
+def _main_impl(args: argparse.Namespace) -> None:
     bpm_range = _parse_range(args.random_bpm_range)
     try:
         fixed_tonic: int | str = int(args.tonic)
@@ -1345,16 +1675,38 @@ def main() -> None:
 
     if args.target_events <= 0:
         raise ValueError("target event count must be positive")
-    if args.target_songs <= 0:
-        raise ValueError("target song count must be positive")
+    if not (0.0 < args.pop_rock_ratio < 1.0):
+        raise ValueError("pop_rock_ratio must be between 0.0 and 1.0 exclusive")
 
-    jazz_events = args.target_events // 2
+    pop_rock_events = int(round(args.target_events * args.pop_rock_ratio))
+    jazz_events = args.target_events - pop_rock_events
     events_by_genre = {
+        "pop_rock": pop_rock_events,
         "jazz": jazz_events,
-        "pop_rock": args.target_events - jazz_events,
     }
-    if min(events_by_genre.values()) < args.target_songs:
-        raise ValueError("target event count must provide at least one event per song")
+
+    if args.total_songs is not None:
+        if args.total_songs <= 0:
+            raise ValueError("total song count must be positive")
+        pop_rock_songs = int(round(args.total_songs * args.pop_rock_ratio))
+        jazz_songs = args.total_songs - pop_rock_songs
+        songs_by_genre = {
+            "pop_rock": pop_rock_songs,
+            "jazz": jazz_songs,
+        }
+    else:
+        if args.target_songs <= 0:
+            raise ValueError("target song count must be positive")
+        songs_by_genre = {
+            genre: args.target_songs
+            for genre in VALID_GENRES
+        }
+
+    for genre, event_count in events_by_genre.items():
+        if event_count < songs_by_genre[genre]:
+            raise ValueError(
+                f"target event count for {genre} ({event_count}) must provide at least one event per song ({songs_by_genre[genre]})"
+            )
 
     if args.out_dir is None:
         output_dirs = {
@@ -1380,12 +1732,13 @@ def main() -> None:
     random_bpm = args.random_bpm or args.debug
     print(
         f"Generating {args.target_events} target event(s) "
-        f"({jazz_events} jazz, {args.target_events - jazz_events} pop/rock) "
+        f"({events_by_genre['pop_rock']} pop/rock, {events_by_genre['jazz']} jazz; "
+        f"{args.pop_rock_ratio * 100:.0f}/{(1.0 - args.pop_rock_ratio) * 100:.0f} split) "
         f"-> {output_description}"
     )
     generate_target_corpus(
-        songs_per_genre=args.target_songs,
         events_by_genre=events_by_genre,
+        songs_by_genre=songs_by_genre,
         tonic_pc=fixed_tonic,
         bpm=args.bpm,
         temperature=args.temperature,
@@ -1398,6 +1751,10 @@ def main() -> None:
         no_chord_rate=0.0 if args.no_chord_off else args.no_chord_rate,
         random_bpm=random_bpm,
         random_bpm_range=bpm_range,
+        triad_target_scale=args.triad_target_scale,
+        bimodal_natural_ratio=args.bimodal_natural_ratio,
+        slice_inversions=args.slice_inversions,
+        sustained_inversion_rate=args.sustained_inversion_rate,
     )
     print("Done.")
 
