@@ -267,7 +267,7 @@ def _mix_flac(
     gains = profile["role_gains_db"]
     sample_rate = profile["sample_rate_hz"]
 
-    v1_filter = "aeval='val(0)-0.05*val(0)*val(0)*val(0)':c=same,lowshelf=f=120:g=2.0:t=q,lowpass=f=3500"
+    v1_filter = "aeval='val(0)-0.05*val(0)*val(0)*val(0)':c=same,lowpass=f=3500"
 
     for index, (track, wav_path) in enumerate(wav_paths):
         input_args.extend(["-i", str(wav_path)])
@@ -336,8 +336,12 @@ def _mix_flac(
         )
         current_label = "[detuned]"
 
-    # Studio production FX (Spec 17 §4: EQ tilt, tape saturation, dynamic bus compand)
+    # Studio production FX (v3 calibrated: mastering presence shelf, EQ tilt, tape saturation, true bus compand)
     if production_fx:
+        filters.append(
+            f"{current_label}highshelf=f=2000:g=2.5:t=q[brightened]"
+        )
+        current_label = "[brightened]"
         if abs(eq_tilt_db) > 0.01:
             filters.append(
                 f"{current_label}lowshelf=f=1500:g={eq_tilt_db:g}:t=q,highshelf=f=1500:g={-eq_tilt_db:g}:t=q[eq_tilted]"
@@ -348,7 +352,7 @@ def _mix_flac(
         )
         current_label = "[saturated]"
         filters.append(
-            f"{current_label}compand=attacks=0.02:decays=0.15:points=-80/-80|-24/-24|-12/-8|0/-3[compressed]"
+            f"{current_label}compand=attacks=0.02:decays=0.15:points=-80/-80|-24/-18|-12/-10|0/-3[compressed]"
         )
         current_label = "[compressed]"
 
@@ -652,8 +656,8 @@ def render_audio_bundle(
         selected_roles = _selected_roles(raw_record, manifest)
         song_sf = sample_soundfont_for_ordinal(available_soundfonts, seed, ordinal)
         song_pcd = bool(
-            raw_record.get("power_chord_distortion")
-            or (power_chord_distortion and (raw_record.get("has_power_chords", True)))
+            power_chord_distortion
+            and raw_record.get("power_chord_distortion", False)
         )
         song_args.append((
             ordinal,
@@ -696,8 +700,8 @@ def render_audio_bundle(
             selected_roles = _selected_roles(raw_record, manifest)
             song_sf = sample_soundfont_for_ordinal(available_soundfonts, seed, ordinal)
             song_pcd = bool(
-                raw_record.get("power_chord_distortion")
-                or (power_chord_distortion and (raw_record.get("has_power_chords", True)))
+                power_chord_distortion
+                and raw_record.get("power_chord_distortion", False)
             )
             song_dir = root / f"song_{ordinal}"
             song_dir.mkdir(parents=True, exist_ok=True)
@@ -996,8 +1000,8 @@ def mix_audio_bundle_from_stems(
 
         song_dir = root / f"song_{ordinal}"
         song_pcd = bool(
-            raw_record.get("power_chord_distortion")
-            or (power_chord_distortion and (raw_record.get("has_power_chords", True)))
+            power_chord_distortion
+            and raw_record.get("power_chord_distortion", False)
         )
         song_args.append((
             ordinal,

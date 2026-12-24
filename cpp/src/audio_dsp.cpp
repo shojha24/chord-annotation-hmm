@@ -631,14 +631,18 @@ void apply_bus_compand(float* left, float* right, size_t n, int channels, int sr
     double env = 0.0;
 
     auto transfer_db = [](double in_db) -> double {
-        if (in_db <= -24.0) return in_db;
+        if (in_db <= -80.0) return in_db;
+        if (in_db <= -24.0) {
+            // (-80,-80) to (-24,-18): gentle upward lift for quiet passages
+            return -80.0 + (in_db + 80.0) * (62.0 / 56.0);
+        }
         if (in_db <= -12.0) {
-            // (-24,-24) to (-12,-8): slope 16/12 = 4/3
-            return -24.0 + (in_db + 24.0) * (16.0 / 12.0);
+            // (-24,-18) to (-12,-10): slope 8/12 = 2/3 (1.5:1 compression)
+            return -18.0 + (in_db + 24.0) * (8.0 / 12.0);
         }
         if (in_db <= 0.0) {
-            // (-12,-8) to (0,-3): slope 5/12
-            return -8.0 + (in_db + 12.0) * (5.0 / 12.0);
+            // (-12,-10) to (0,-3): slope 7/12 (~1.7:1 compression)
+            return -10.0 + (in_db + 12.0) * (7.0 / 12.0);
         }
         return -3.0;
     };
@@ -942,9 +946,7 @@ FlacResult mix_and_encode_flac(
             for (float& x : work) {
                 x = x - 0.05f * x * x * x;
             }
-            Biquad ls = Biquad::lowshelf(sr, 120.0, 2.0);
             Biquad lp = Biquad::lowpass(sr, 3500.0);
-            ls.process_inplace(work.data(), work.size());
             lp.process_inplace(work.data(), work.size());
         } else if (s.role == "V0" && cfg.power_chord_distortion) {
             Biquad ls1 = Biquad::lowshelf(sr, 100.0, -3.0);
@@ -953,8 +955,8 @@ FlacResult mix_and_encode_flac(
                 float c = std::max(-1.0f, std::min(1.0f, x));
                 x = 1.5f * c * (1.0f - (c * c) / 3.0f);
             }
-            Biquad hs = Biquad::highshelf(sr, 4500.0, -6.0);
-            Biquad ls2 = Biquad::lowshelf(sr, 250.0, 2.5);
+            Biquad hs = Biquad::highshelf(sr, 5000.0, -2.5);
+            Biquad ls2 = Biquad::lowshelf(sr, 250.0, 1.0);
             hs.process_inplace(work.data(), work.size());
             ls2.process_inplace(work.data(), work.size());
         }
@@ -1045,8 +1047,16 @@ FlacResult mix_and_encode_flac(
         }
     }
 
-    // Studio Production FX
+    // Studio Production FX (v3 calibrated: mastering presence shelf, EQ tilt, tape saturation, bus compand)
     if (cfg.production_fx) {
+        {
+            Biquad pres_l = Biquad::highshelf(sr, 2000.0, 2.5);
+            pres_l.process_inplace(left.data(), max_len);
+            if (cfg.channels == 2) {
+                Biquad pres_r = Biquad::highshelf(sr, 2000.0, 2.5);
+                pres_r.process_inplace(right.data(), max_len);
+            }
+        }
         if (std::abs(cfg.eq_tilt_db) > 0.01) {
             Biquad ls_l = Biquad::lowshelf(sr, 1500.0, cfg.eq_tilt_db);
             Biquad hs_l = Biquad::highshelf(sr, 1500.0, -cfg.eq_tilt_db);

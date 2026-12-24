@@ -824,11 +824,15 @@ def _next_target_pc(song: Song, event_index: int) -> int | None:
 
 def filter_melody_pitch_candidates(candidates: list[int], triad: str, root_pc: int) -> list[int]:
     """Prevent third-leakage into third-less chord events (Spec 19 §4.2)."""
+    if triad == "1":
+        # Unison / lone root: strictly restrict to root octaves so '1' stays bare unison
+        filtered = [p for p in candidates if ((p - root_pc) % 12) == 0]
+        return filtered if filtered else candidates
     if triad == "5":
         allowed = {0, 5, 7, 10}
         filtered = [p for p in candidates if ((p - root_pc) % 12) in allowed]
         return filtered if filtered else candidates
-    elif triad in ("sus4", "sus2", "1"):
+    elif triad in ("sus4", "sus2"):
         forbidden_intervals = {3, 4}  # minor 3rd, major 3rd
         filtered = [p for p in candidates if ((p - root_pc) % 12) not in forbidden_intervals]
         return filtered if filtered else candidates
@@ -1050,6 +1054,8 @@ def enumerate_melody_candidates(
                 continue
             if triad in ("5", "sus4", "sus2", "1"):
                 interval = (midi - event_root_pc) % 12
+                if triad == "1" and interval != 0:
+                    continue
                 if interval in {3, 4}:
                     continue
                 if triad == "5" and interval not in {0, 5, 7, 10}:

@@ -67,10 +67,11 @@ Empirical analysis and sim-to-real transfer benchmarks confirm that **5,000 song
 python3 target_corpus_gen.py \
   --target-events 500000 \
   --total-songs 5000 \
-  --pop-rock-ratio 0.65 \
-  --bimodal-natural-ratio 0.5 \
-  --triad-target-scale 3.0 \
-  --sustained-inversion-rate 0.10 \
+  --pop-rock-ratio 0.85 \
+  --bimodal-natural-ratio 0.60 \
+  --triad-target-scale 1.0 \
+  --sustained-inversion-rate 0.02 \
+  --no-chord-rate 0.045 \
   --slice-inversions \
   --debug \
   --seed 15001 \

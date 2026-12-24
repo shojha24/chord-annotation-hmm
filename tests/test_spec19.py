@@ -312,12 +312,12 @@ def test_spec19_generate_melody_zero_third_leakage():
 # ============================================================================
 
 def test_spec19_power_chord_distortion_filter_constant():
-    """Verify POWER_CHORD_DISTORTION_FILTER exact filter string per Spec 19 §4.3."""
+    """Verify POWER_CHORD_DISTORTION_FILTER exact filter string (v3 calibrated)."""
     expected = (
         "lowshelf=f=100:g=-3.0,"
         "aeval='(3/2)*val(0)*(1-(val(0)*val(0))/3)':c=same,"
-        "highshelf=f=4500:g=-6.0,"
-        "lowshelf=f=250:g=2.5"
+        "highshelf=f=5000:g=-2.5,"
+        "lowshelf=f=250:g=1.0"
     )
     assert POWER_CHORD_DISTORTION_FILTER == expected
 

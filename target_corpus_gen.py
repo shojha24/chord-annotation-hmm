@@ -61,46 +61,50 @@ TARGET_LABEL_DIRS: Dict[str, str] = {
 }
 RARE_TRIAD_TARGETS: Dict[str, Dict[str, int]] = {
     "jazz": {
-        "sus2": 1_200,
-        "augmented": 1_200,
-        "diminished": 3_500,
+        "sus2": 600,
+        "augmented": 600,
+        "diminished": 1_000,
         "1": 0,
-        "5": 800,
-        "sus4": 2_500,
+        "5": 600,
+        "sus4": 1_800,
     },
     "pop_rock": {
-        "sus2": 7_000,
-        "augmented": 1_200,
-        "diminished": 2_500,
+        "sus2": 1_800,
+        "augmented": 800,
+        "diminished": 1_000,
         "1": 3_000,
-        "5": 4_500,
-        "sus4": 6_000,
+        "5": 5_500,
+        "sus4": 4_500,
     },
 }
 RARE_EXTENSION_TARGETS: Dict[str, Dict[str, int]] = {
     "jazz": {
-        "b7": 40_000,
-        "b9": 2_000,
-        "#9": 1_500,
-        "11": 2_000,
-        "#11": 1_500,
-        "13": 1_500,
-        "b13": 1_500,
+        "b7": 18_000,
+        "b9": 700,
+        "#9": 900,
+        "11": 1_500,
+        "#11": 600,
+        "13": 1_000,
+        "b13": 500,
     },
     "pop_rock": {
-        "b7": 90_000,
-        "b9": 700,
-        "#9": 4_000,
-        "11": 2_500,
-        "#11": 1_000,
-        "13": 1_200,
-        "b13": 1_200,
+        "b7": 20_000,
+        "b9": 350,
+        "#9": 1_800,
+        "11": 2_000,
+        "#11": 400,
+        "13": 900,
+        "b13": 450,
     },
 }
 DENSE_EXTENSION_TARGETS: Dict[str, Dict[int, int]] = {
-    "pop_rock": {2: 15_000, 3: 3_000, 4: 800},
-    "jazz": {2: 15_000, 3: 3_000, 4: 1_000},
+    "pop_rock": {2: 8_000, 3: 1_500, 4: 400},
+    "jazz": {2: 10_000, 3: 2_000, 4: 500},
 }
+# Exotic non-chord bass intervals (+1, +6, +8, +9, +11) are attenuated when
+# sampling Stage 2 so combined exotic bass share stays <0.5% (real: 0.43%).
+EXOTIC_BASS_INTERVALS = frozenset({"1", "6", "8", "9", "11"})
+EXOTIC_BASS_SCALE = 0.15
 EXTENSION_TARGET_SLOTS = {
     "b7": "seventh",
     "7": "seventh",
@@ -510,7 +514,7 @@ class TargetChordGenerator(ChordGenerator):
         self,
         *args,
         instrument_profile: Optional[str] = None,
-        sustained_inversion_rate: float = 0.10,
+        sustained_inversion_rate: float = 0.02,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -1039,9 +1043,18 @@ class TargetChordGenerator(ChordGenerator):
                     s2_key = (root_str, state_hist.bass_prev)
                     dist2 = self._stage2_dist_cache.get(s2_key)
                     if dist2 is None:
-                        dist2 = stage2_distribution(
+                        raw_dist2 = stage2_distribution(
                             root_str, state_hist.bass_prev, self.stage2, self.params
                         )
+                        if raw_dist2:
+                            attenuated = {
+                                k: (v * EXOTIC_BASS_SCALE if k in EXOTIC_BASS_INTERVALS else v)
+                                for k, v in raw_dist2.items()
+                            }
+                            tot = sum(attenuated.values())
+                            dist2 = {k: v / tot for k, v in attenuated.items()} if tot > 0 else raw_dist2
+                        else:
+                            dist2 = {}
                         self._stage2_dist_cache[s2_key] = dist2
                     bass_str = weighted_choice(dist2, self.rng) if dist2 else "0"
                     bass_interval = int(bass_str)
@@ -1295,12 +1308,13 @@ def generate_target_corpus(
     random_tonic: bool = False,
     random_bpm: bool = False,
     random_bpm_range: Tuple[int, int] = (60, 180),
-    no_chord_rate: float = 0.01,
+    no_chord_rate: float = 0.045,
     no_chord_seed: int | None = None,
+    no_chord_span_range: Optional[Tuple[int, int]] = (1, 3),
     triad_target_scale: float = 1.0,
     bimodal_natural_ratio: float = 0.0,
     slice_inversions: bool = False,
-    sustained_inversion_rate: float = 0.10,
+    sustained_inversion_rate: float = 0.02,
 ) -> Dict[str, List[List[dict]]]:
     """Generate the quota-driven §08 corpus without mixing genre models.
 
@@ -1508,6 +1522,7 @@ def generate_target_corpus(
             rate=no_chord_rate,
             mode="exact",
             seed=no_chord_seed if no_chord_seed is not None else genre_seed,
+            span_range=no_chord_span_range,
         )
         final_songs = []
         if output_dirs is not None:
@@ -1618,13 +1633,13 @@ def parse_args():
     parser.add_argument("--min-count-b", type=int, default=500)
     parser.add_argument("--epsilon-floor", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--no-chord-rate", type=float, default=0.01)
+    parser.add_argument("--no-chord-rate", type=float, default=0.045)
     parser.add_argument("--no-chord-off", action="store_true")
     parser.add_argument(
         "--triad-target-scale",
         type=float,
-        default=2.5,
-        help="Scaling factor for rare triad targets (sus2, sus4, diminished, augmented). Default 2.5 to increase rare triad density and reduce plain major chord dominance while preserving rare extension quotas.",
+        default=1.0,
+        help="Scaling factor for rare triad targets (sus2, sus4, diminished, augmented). Default 1.0 to match real-world triad priors while preserving rare extension quotas.",
     )
     parser.add_argument(
         "--bimodal-natural-ratio",
@@ -1641,8 +1656,8 @@ def parse_args():
     parser.add_argument(
         "--sustained-inversion-rate",
         type=float,
-        default=0.10,
-        help="Probability of sustained first (/3) or second (/5) inversion chords on whole/half note durations (Spec 18 §3.2). Default: 0.10.",
+        default=0.02,
+        help="Probability of sustained first (/3) or second (/5) inversion chords on whole/half note durations. Default: 0.02.",
     )
     parser.add_argument("--dist-dir", default=_DEFAULT_DIST_DIR)
     parser.add_argument(

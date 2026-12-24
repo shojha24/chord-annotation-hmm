@@ -168,12 +168,12 @@ DEFAULT_DURATION_WEIGHTS = {
 }
 GENRE_DURATION_WEIGHTS = {
     "pop_rock": {
-        "ww": 0.02, "w.": 0.03, "w": 0.60, "h.": 0.05,
-        "h": 0.20, "q.": 0.05, "q": 0.05,
+        "ww": 0.12, "w.": 0.06, "w": 0.57, "h.": 0.04,
+        "h": 0.15, "q.": 0.03, "q": 0.03,
     },
     "jazz": {
-        "ww": 0.01, "w.": 0.01, "w": 0.30, "h.": 0.08,
-        "h": 0.40, "q.": 0.05, "q": 0.15,
+        "ww": 0.04, "w.": 0.04, "w": 0.45, "h.": 0.07,
+        "h": 0.30, "q.": 0.04, "q": 0.06,
     },
 }
 GENRE_LABEL_DIRS: Dict[str, str] = {
@@ -700,8 +700,15 @@ def apply_no_chord_filter(
     mode: str = "exact",
     seed: int | None = None,
     eligible_predicate=None,
+    span_range: Optional[Tuple[int, int]] = None,
 ) -> List[List[dict]]:
-    """Replace eligible timed events with canonical Harte ``N`` records."""
+    """Replace eligible timed events with canonical Harte ``N`` records.
+
+    When ``span_range=(min_span, max_span)`` is provided with ``max_span > 1``
+    and ``mode == 'exact'``, eligible events are grouped into contiguous
+    multi-event ``N`` spans (e.g. 2-3 bars, ~3.5-5.0s) before falling back to
+    single eligible events to hit the exact target count.
+    """
     if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not 0 <= rate <= 1:
         raise ValueError("no-chord rate must be between 0 and 1")
     if mode not in {"exact", "probabilistic"}:
@@ -722,7 +729,48 @@ def apply_no_chord_filter(
                 f"requested {target} no-chord events at rate {rate}, "
                 f"but only {len(candidates)} eligible events are available"
             )
-        selected = set(_no_chord_rng(seed).sample(candidates, target))
+        rng = _no_chord_rng(seed)
+        if span_range is not None and span_range[1] > 1 and target > 0:
+            min_span = max(1, int(span_range[0]))
+            max_span = max(min_span, int(span_range[1]))
+            candidate_set = set(candidates)
+            # Collect maximal contiguous runs of eligible indices per song
+            runs: List[Tuple[int, int, int]] = []  # (song_idx, start_idx, length)
+            for s_idx, song in enumerate(result):
+                i = 0
+                n = len(song)
+                while i < n:
+                    if (s_idx, i) in candidate_set:
+                        j = i
+                        while j < n and (s_idx, j) in candidate_set:
+                            j += 1
+                        if j - i >= min_span:
+                            runs.append((s_idx, i, j - i))
+                        i = j
+                    else:
+                        i += 1
+            rng.shuffle(runs)
+            selected: set[Tuple[int, int]] = set()
+            for s_idx, start_idx, run_len in runs:
+                if len(selected) >= target:
+                    break
+                remaining = target - len(selected)
+                if remaining < min_span:
+                    break
+                span_len = min(rng.randint(min_span, max_span), run_len, remaining)
+                # Prefer start/end of run (intros/outros) or random offset inside run
+                max_offset = run_len - span_len
+                if start_idx == 0 and rng.random() < 0.5:
+                    offset = 0
+                else:
+                    offset = rng.randint(0, max_offset) if max_offset > 0 else 0
+                for k in range(start_idx + offset, start_idx + offset + span_len):
+                    selected.add((s_idx, k))
+            if len(selected) < target:
+                remaining_candidates = [c for c in candidates if c not in selected]
+                selected.update(rng.sample(remaining_candidates, target - len(selected)))
+        else:
+            selected = set(rng.sample(candidates, target))
     else:
         if rate == 0:
             selected = set()

@@ -27,7 +27,7 @@ REFERENCE_RENDER_PROFILE = {
     "tail_policy": "preserve_release",
     "loudness_target_lufs": -18.0,
     "true_peak_ceiling_dbtp": -1.0,
-    "role_gains_db": {"V0": 0.0, "V1": 1.0, "V2": -1.0, "V9": -1.5},
+    "role_gains_db": {"V0": 0.0, "V1": -0.5, "V2": -0.5, "V9": -1.0},
 }
 ASSET_REGISTRY = {
     "general-midi-fallback-v1": {
@@ -39,12 +39,12 @@ ASSET_REGISTRY = {
     },
 }
 
-# Spec 19 §4.3: overdriven power chord guitar filter
+# Spec 19 §4.3 (v3 calibrated): overdriven power chord guitar filter
 POWER_CHORD_DISTORTION_FILTER = (
     "lowshelf=f=100:g=-3.0,"  # cut sub-mud before clipping
     "aeval='(3/2)*val(0)*(1-(val(0)*val(0))/3)':c=same,"  # cubic soft-clipping overdrive
-    "highshelf=f=4500:g=-6.0,"  # cabinet frequency roll-off
-    "lowshelf=f=250:g=2.5"     # warm body resonance
+    "highshelf=f=5000:g=-2.5,"  # gentle cabinet roll-off preserving upper clarity
+    "lowshelf=f=250:g=1.0"     # controlled body resonance
 )
 
 
