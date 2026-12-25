@@ -672,6 +672,14 @@ class Engine:
                     filtered = unique_filtered
 
                 if filtered:
+                    if not bass_active:
+                        expected_bass_pc = (root_pc + chord.bass_interval) % 12
+                        bass_aligned = [
+                            c for c in filtered
+                            if c.pitches and (min(c.pitches) % 12 == expected_bass_pc)
+                        ]
+                        if bass_aligned:
+                            filtered = bass_aligned
                     chosen_diag = {
                         "candidates": len(filtered),
                         "tau": policy.tau,

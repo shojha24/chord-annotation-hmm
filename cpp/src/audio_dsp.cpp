@@ -226,6 +226,22 @@ struct Biquad {
         return bq;
     }
 
+    static Biquad peaking(double sr, double f0, double gain_db, double q = 0.7071067811865476) {
+        double A = std::pow(10.0, gain_db / 40.0);
+        double w0 = 2.0 * kPi * f0 / sr;
+        double cosw = std::cos(w0);
+        double sinw = std::sin(w0);
+        double alpha = sinw / (2.0 * q);
+        double a0 = 1.0 + alpha / A;
+        Biquad bq;
+        bq.b0 = (1.0 + alpha * A) / a0;
+        bq.b1 = (-2.0 * cosw) / a0;
+        bq.b2 = (1.0 - alpha * A) / a0;
+        bq.a1 = (-2.0 * cosw) / a0;
+        bq.a2 = (1.0 - alpha / A) / a0;
+        return bq;
+    }
+
     inline float process(float x) noexcept {
         double y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
@@ -622,29 +638,33 @@ void apply_lookahead_limiter(float* left, float* right, size_t n, int channels, 
 }
 
 // -----------------------------------------------------------------------------
-// Compand (matches FFmpeg compand=attacks=0.02:decays=0.15:points=-80/-80|-24/-24|-12/-8|0/-3)
+// Compand (Spec 20 §4.3: matches FFmpeg compand=attacks=0.01:decays=0.12:points=-80/-80|-36/-26|-24/-16|-12/-12|0/-8)
 // -----------------------------------------------------------------------------
 
 void apply_bus_compand(float* left, float* right, size_t n, int channels, int sr) {
-    const double alpha_a = 1.0 - std::exp(-1.0 / (0.02 * sr));
-    const double alpha_r = 1.0 - std::exp(-1.0 / (0.15 * sr));
+    const double alpha_a = 1.0 - std::exp(-1.0 / (0.01 * sr));
+    const double alpha_r = 1.0 - std::exp(-1.0 / (0.12 * sr));
     double env = 0.0;
 
     auto transfer_db = [](double in_db) -> double {
         if (in_db <= -80.0) return in_db;
+        if (in_db <= -36.0) {
+            // (-80,-80) to (-36,-26): upward floor lift (+10 dB at -36 dB)
+            return -80.0 + (in_db + 80.0) * (54.0 / 44.0);
+        }
         if (in_db <= -24.0) {
-            // (-80,-80) to (-24,-18): gentle upward lift for quiet passages
-            return -80.0 + (in_db + 80.0) * (62.0 / 56.0);
+            // (-36,-26) to (-24,-16): 1.2:1 gentle glue
+            return -26.0 + (in_db + 36.0) * (10.0 / 12.0);
         }
         if (in_db <= -12.0) {
-            // (-24,-18) to (-12,-10): slope 8/12 = 2/3 (1.5:1 compression)
-            return -18.0 + (in_db + 24.0) * (8.0 / 12.0);
+            // (-24,-16) to (-12,-12): 3.0:1 compression
+            return -16.0 + (in_db + 24.0) * (4.0 / 12.0);
         }
         if (in_db <= 0.0) {
-            // (-12,-10) to (0,-3): slope 7/12 (~1.7:1 compression)
-            return -10.0 + (in_db + 12.0) * (7.0 / 12.0);
+            // (-12,-12) to (0,-8): 3.0:1 compression
+            return -12.0 + (in_db + 12.0) * (4.0 / 12.0);
         }
-        return -3.0;
+        return -8.0;
     };
 
     for (size_t i = 0; i < n; ++i) {
@@ -664,6 +684,86 @@ void apply_bus_compand(float* left, float* right, size_t n, int channels, int sr
         if (channels == 2 && right) {
             right[i] = static_cast<float>(right[i] * gain);
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic Room / Tape Noise Floor (Spec 20 §4.1)
+// -----------------------------------------------------------------------------
+
+void add_noise_floor_channel(
+    float* buf,
+    size_t n,
+    double sr,
+    double target_db,
+    bool tape_bandlimit,
+    uint64_t seed
+) {
+    if (n == 0) return;
+    uint64_t state = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    auto next_white = [&state]() -> double {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        uint64_t x = state * 2685821657736338717ULL;
+        // Convert top 53 bits to [-1.0, 1.0]
+        double u = static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+        return u * 2.0 - 1.0;
+    };
+
+    std::vector<float> noise(n);
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double white = next_white();
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        double pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+        b6 = white * 0.115926;
+        noise[i] = static_cast<float>(pink);
+    }
+
+    // High-pass both pink and tape noise at 150 Hz so ambient floor does not inflate Octaves 1-2 bass CQT
+    Biquad hp = Biquad::highpass(sr, 150.0);
+    hp.process_inplace(noise.data(), n);
+    if (tape_bandlimit) {
+        Biquad lp = Biquad::lowpass(sr, 6500.0);
+        lp.process_inplace(noise.data(), n);
+    }
+
+    double energy = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double v = static_cast<double>(noise[i]);
+        energy += v * v;
+    }
+    double rms = std::sqrt(energy / static_cast<double>(n));
+    if (rms <= 1e-12) return;
+    float scale = static_cast<float>(std::pow(10.0, target_db / 20.0) / rms);
+    for (size_t i = 0; i < n; ++i) {
+        buf[i] += noise[i] * scale;
+    }
+}
+
+void apply_noise_floor(
+    float* left,
+    float* right,
+    size_t n,
+    int channels,
+    int sr,
+    double target_db,
+    const std::string& noise_type,
+    uint64_t seed
+) {
+    if (n == 0 || target_db <= -100.0 || noise_type.empty() || noise_type == "none" || noise_type == "off") {
+        return;
+    }
+    bool tape = (noise_type == "tape");
+    add_noise_floor_channel(left, n, static_cast<double>(sr), target_db, tape, seed);
+    if (channels == 2 && right) {
+        add_noise_floor_channel(right, n, static_cast<double>(sr), target_db, tape, seed ^ 0x517cc1b727220a95ULL);
     }
 }
 
@@ -1047,13 +1147,21 @@ FlacResult mix_and_encode_flac(
         }
     }
 
-    // Studio Production FX (v3 calibrated: mastering presence shelf, EQ tilt, tape saturation, bus compand)
+    // Studio Production FX (Spec 20 §4.2-4.3 calibrated: 140Hz low-shelf trim, 600Hz mid-band body bell, 1800Hz presence shelf, EQ tilt, tape saturation, commercial bus compand)
     if (cfg.production_fx) {
         {
-            Biquad pres_l = Biquad::highshelf(sr, 2000.0, 2.5);
+            Biquad sub_l = Biquad::lowshelf(sr, 140.0, -3.5);
+            Biquad mid_l = Biquad::peaking(sr, 600.0, 3.5, 0.65);
+            Biquad pres_l = Biquad::highshelf(sr, 1800.0, 3.0);
+            sub_l.process_inplace(left.data(), max_len);
+            mid_l.process_inplace(left.data(), max_len);
             pres_l.process_inplace(left.data(), max_len);
             if (cfg.channels == 2) {
-                Biquad pres_r = Biquad::highshelf(sr, 2000.0, 2.5);
+                Biquad sub_r = Biquad::lowshelf(sr, 140.0, -3.5);
+                Biquad mid_r = Biquad::peaking(sr, 600.0, 3.5, 0.65);
+                Biquad pres_r = Biquad::highshelf(sr, 1800.0, 3.0);
+                sub_r.process_inplace(right.data(), max_len);
+                mid_r.process_inplace(right.data(), max_len);
                 pres_r.process_inplace(right.data(), max_len);
             }
         }
@@ -1082,7 +1190,7 @@ FlacResult mix_and_encode_flac(
         apply_bus_compand(left.data(), cfg.channels == 2 ? right.data() : nullptr, max_len, cfg.channels, cfg.sample_rate_hz);
     }
 
-    // Two-pass EBU R128 loudness normalization + true-peak limiter
+    // Two-pass EBU R128 loudness normalization + post-loudnorm noise floor + true-peak limiter
     double lufs = compute_integrated_lufs(left.data(), cfg.channels == 2 ? right.data() : nullptr, max_len, cfg.channels, cfg.sample_rate_hz);
     if (lufs > -69.5) {
         double delta_db = cfg.loudness_target_lufs - lufs;
@@ -1092,6 +1200,16 @@ FlacResult mix_and_encode_flac(
             if (cfg.channels == 2) right[i] *= gain;
         }
     }
+    apply_noise_floor(
+        left.data(),
+        cfg.channels == 2 ? right.data() : nullptr,
+        max_len,
+        cfg.channels,
+        cfg.sample_rate_hz,
+        cfg.noise_floor_db,
+        cfg.noise_floor_type,
+        cfg.noise_seed
+    );
     float ceiling_lin = static_cast<float>(std::pow(10.0, cfg.true_peak_ceiling_dbtp / 20.0));
     apply_lookahead_limiter(left.data(), cfg.channels == 2 ? right.data() : nullptr, max_len, cfg.channels, cfg.sample_rate_hz, ceiling_lin);
 

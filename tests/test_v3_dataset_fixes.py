@@ -141,7 +141,8 @@ def test_v3_unison_and_power_chord_bass_and_melody_purity():
     for seed in range(30):
         bass_tokens = BassModule(seed=seed).render(prog).split()[2:]
         # First chord C:1 must be a single whole-note C (no walking 3rd/5th/approach)
-        assert bass_tokens[0].startswith("C") and bass_tokens[0].endswith("w"), (
+        b0 = bass_tokens[0].split("a")[0]
+        assert b0.startswith("C") and b0.endswith("w"), (
             f"Seed {seed}: C:1 bass emitted non-pedal token {bass_tokens[0]}"
         )
         # Second chord G:5 must only contain G or D (never B/Bb/approach)

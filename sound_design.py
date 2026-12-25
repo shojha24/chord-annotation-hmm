@@ -205,10 +205,25 @@ def sample_gain_jitter_for_ordinal(
     s = gain_jitter_db / 3.0
     return {
         "V0": rng.uniform(-3.0 * s, 3.0 * s),
-        "V1": rng.uniform(-3.0 * s, 3.0 * s),
+        "V1": rng.uniform(-5.0 * s, 1.5 * s),
         "V2": rng.uniform(-3.0 * s, 4.0 * s),
         "V9": rng.uniform(-4.0 * s, 4.0 * s),
     }
+
+
+def sample_noise_floor_for_ordinal(
+    root_seed: int,
+    ordinal: int,
+    min_db: float = -44.0,
+    max_db: float = -34.0,
+) -> tuple[float, str]:
+    """Deterministically sample per-song room/tape noise floor level (dBFS) and profile (Spec 20 §4.1)."""
+    seed = derive_seed(root_seed, "noise-floor", ordinal)
+    import random
+    rng = random.Random(seed)
+    level_db = rng.uniform(min_db, max_db)
+    noise_type = "pink" if rng.random() < 0.60 else "tape"
+    return level_db, noise_type
 
 
 def sample_detune_for_ordinal(

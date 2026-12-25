@@ -115,13 +115,14 @@ def test_spec19_bass_module_renders_root_fifth_groove_without_slash_label():
         ],
     }
 
-    # Test seeds to find one that triggers the 25% root-5th groove roll (e.g. seeds 5, 6)
+    # Test seeds to find one that triggers the root-5th beat-4 pickup groove (Spec 20 §2.2.C)
     groove_rendered = False
-    for seed in range(10):
+    for seed in range(50):
         bass_mod = BassModule(seed=seed)
         tokens_str = bass_mod.render(progression)
-        # Root C + Fifth G half note groove in audio tokens
-        if ("C2h G2h" in tokens_str) or ("C3h G2h" in tokens_str) or ("C3h G3h" in tokens_str):
+        # Root C (h.) + Fifth G (q) pickup in audio tokens (with velocity humanization)
+        stripped = " ".join(tok.split("a")[0] for tok in tokens_str.split())
+        if ("C2h. G2q" in stripped) or ("C3h. G2q" in stripped) or ("C3h. G3q" in stripped):
             groove_rendered = True
             break
 

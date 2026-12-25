@@ -27,6 +27,7 @@ from sound_design import (
     sample_detune_for_ordinal,
     sample_eq_tilt_for_ordinal,
     sample_gain_jitter_for_ordinal,
+    sample_noise_floor_for_ordinal,
     sample_soundfont_for_ordinal,
     soundfont_asset_manifest,
 )
@@ -227,6 +228,9 @@ def _mix_flac(
     eq_tilt_db: float = 0.0,
     temp_dir: Path | None = None,
     power_chord_distortion: bool = False,
+    noise_floor_db: float | None = None,
+    noise_floor_type: str | None = None,
+    noise_seed: int = 0,
 ) -> None:
     if not wav_paths:
         raise ValueError("cannot mix an empty role selection")
@@ -244,6 +248,8 @@ def _mix_flac(
         )
     ):
         gains = {str(k): float(v) for k, v in profile["role_gains_db"].items()}
+        nf_db = float(noise_floor_db) if noise_floor_db is not None else -120.0
+        nf_type = "" if not noise_floor_type or noise_floor_type.lower() in ("none", "off", "false") else noise_floor_type.lower()
         pcg_native.mix_wav_paths_and_encode_flac(
             [(str(track), str(p)) for track, p in wav_paths],
             str(flac_path),
@@ -258,6 +264,9 @@ def _mix_flac(
             bool(production_fx),
             float(eq_tilt_db),
             bool(power_chord_distortion),
+            nf_db,
+            nf_type,
+            int(noise_seed) & ((1 << 64) - 1),
         )
         return
 
@@ -336,10 +345,10 @@ def _mix_flac(
         )
         current_label = "[detuned]"
 
-    # Studio production FX (v3 calibrated: mastering presence shelf, EQ tilt, tape saturation, true bus compand)
+    # Studio production FX (Spec 20 §4.2-4.3 calibrated: 140Hz low-shelf trim, 600Hz mid-band body bell, 1800Hz presence shelf, EQ tilt, tape saturation, commercial bus compand)
     if production_fx:
         filters.append(
-            f"{current_label}highshelf=f=2000:g=2.5:t=q[brightened]"
+            f"{current_label}lowshelf=f=140:g=-3.5:t=q,equalizer=f=600:t=q:w=0.65:g=3.5,highshelf=f=1800:g=3.0:t=q[brightened]"
         )
         current_label = "[brightened]"
         if abs(eq_tilt_db) > 0.01:
@@ -352,12 +361,39 @@ def _mix_flac(
         )
         current_label = "[saturated]"
         filters.append(
-            f"{current_label}compand=attacks=0.02:decays=0.15:points=-80/-80|-24/-18|-12/-10|0/-3[compressed]"
+            f"{current_label}compand=attacks=0.01:decays=0.12:points=-80/-80|-36/-26|-24/-16|-12/-12|0/-8[compressed]"
         )
         current_label = "[compressed]"
 
-    # Final loudness normalization
-    filters.append(f"{current_label}{loudness}[mix]")
+    # Final loudness normalization + optional post-loudnorm room/tape noise floor (Spec 20 §4.1)
+    apply_nf = (
+        noise_floor_db is not None
+        and float(noise_floor_db) > -100.0
+        and bool(noise_floor_type)
+        and str(noise_floor_type).lower() not in ("none", "off", "false")
+    )
+    if apply_nf:
+        nf_type = str(noise_floor_type).lower()
+        filters.append(f"{current_label}{loudness},aresample={sample_rate}[loudnormed]")
+        # anoisesrc=color=pink + highpass=f=150 has ~-17.6 dBFS RMS (~-18.2 dBFS with tape lowpass=f=6500)
+        nf_gain_db = float(noise_floor_db) + (18.2 if nf_type == "tape" else 17.6)
+        nf_parts = [
+            f"anoisesrc=color=pink:amplitude=1.0:seed={int(noise_seed) & 0x7fffffff}:sample_rate={sample_rate}",
+            "highpass=f=150",
+        ]
+        if nf_type == "tape":
+            nf_parts.append("lowpass=f=6500")
+        nf_parts.append(f"volume={nf_gain_db:g}dB")
+        if profile.get("channels") == 2:
+            nf_parts.append("pan=stereo|c0=c0|c1=c0")
+        filters.append(",".join(nf_parts) + "[nfloor]")
+        ceiling_lin = 10.0 ** (float(profile["true_peak_ceiling_dbtp"]) / 20.0)
+        filters.append(
+            f"[loudnormed][nfloor]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit={ceiling_lin:.6f}:level=false[mix]"
+        )
+    else:
+        filters.append(f"{current_label}{loudness}[mix]")
 
     flac_path.parent.mkdir(parents=True, exist_ok=True)
     sample_fmt = "s16" if profile["bit_depth"] == 16 else "s32"
@@ -470,6 +506,7 @@ def _render_song_audio(
     detune_cents: float = 0.0,
     production_fx: bool = False,
     power_chord_distortion: bool = False,
+    noise_floor: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     song_dir = root / f"song_{ordinal}"
     song_dir.mkdir(parents=True, exist_ok=True)
@@ -507,6 +544,11 @@ def _render_song_audio(
         # Per-song detune cents
         song_detune = sample_detune_for_ordinal(seed, ordinal, detune_cents) if detune_cents > 0.0 else 0.0
         song_eq_tilt = sample_eq_tilt_for_ordinal(seed, ordinal) if production_fx else 0.0
+        if noise_floor:
+            song_nf_db, song_nf_type = sample_noise_floor_for_ordinal(seed, ordinal)
+            song_nf_seed = derive_seed(seed, "noise-floor", ordinal)
+        else:
+            song_nf_db, song_nf_type, song_nf_seed = None, None, 0
 
         if render_mix:
             if role_records:
@@ -552,7 +594,11 @@ def _render_song_audio(
                 mix_kwargs["eq_tilt_db"] = song_eq_tilt
             if power_chord_distortion:
                 mix_kwargs["power_chord_distortion"] = True
-            if temporary_dir is not None and (reverb is not None or abs(song_detune) > 0.001 or production_fx or power_chord_distortion):
+            if noise_floor and song_nf_db is not None:
+                mix_kwargs["noise_floor_db"] = song_nf_db
+                mix_kwargs["noise_floor_type"] = song_nf_type
+                mix_kwargs["noise_seed"] = song_nf_seed
+            if temporary_dir is not None and (reverb is not None or abs(song_detune) > 0.001 or production_fx or power_chord_distortion or noise_floor):
                 mix_kwargs["temp_dir"] = temporary_dir
             _mix_flac(ffmpeg, mix_inputs, mix_path, song_profile, **mix_kwargs)
             mix_record = _file_record(mix_path)
@@ -580,6 +626,8 @@ def _render_song_audio(
             "production_fx_applied": production_fx,
             "eq_tilt_db_applied": song_eq_tilt,
             "power_chord_distortion_applied": power_chord_distortion,
+            "noise_floor_db_applied": song_nf_db,
+            "noise_floor_type": song_nf_type,
         }
         if mix_record is not None:
             result_payload["mix"] = mix_record
@@ -610,6 +658,7 @@ def render_audio_bundle(
     detune_cents: float = 0.0,
     production_fx: bool = False,
     power_chord_distortion: bool = False,
+    noise_floor: bool = False,
 ) -> dict[str, Any]:
     """Render role stems and full mixes from a MIDI manifest."""
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -676,6 +725,7 @@ def render_audio_bundle(
             detune_cents,
             production_fx,
             song_pcd,
+            noise_floor,
         ))
 
     total = len(records)
@@ -730,6 +780,11 @@ def render_audio_bundle(
                     song_gains[role] = float(song_gains[role]) + delta
             song_detune = sample_detune_for_ordinal(seed, ordinal, detune_cents) if detune_cents > 0.0 else 0.0
             song_eq_tilt = sample_eq_tilt_for_ordinal(seed, ordinal) if production_fx else 0.0
+            if noise_floor:
+                song_nf_db, song_nf_type = sample_noise_floor_for_ordinal(seed, ordinal)
+                song_nf_seed = derive_seed(seed, "noise-floor", ordinal)
+            else:
+                song_nf_db, song_nf_type, song_nf_seed = None, None, 0
             native_jobs.append({
                 "ordinal": ordinal,
                 "soundfont_path": str(song_sf),
@@ -749,9 +804,12 @@ def render_audio_bundle(
                     "production_fx": bool(production_fx),
                     "eq_tilt_db": float(song_eq_tilt),
                     "power_chord_distortion": bool(song_pcd),
+                    "noise_floor_db": float(song_nf_db) if song_nf_db is not None else -120.0,
+                    "noise_floor_type": str(song_nf_type or ""),
+                    "noise_seed": int(song_nf_seed),
                 },
             })
-            per_song_meta[ordinal] = (selected_roles, song_sf, song_gains, jitter, song_detune, song_eq_tilt, song_pcd)
+            per_song_meta[ordinal] = (selected_roles, song_sf, song_gains, jitter, song_detune, song_eq_tilt, song_pcd, song_nf_db, song_nf_type)
 
         batch_outs = pcg_native.render_audio_batch(native_jobs, max(1, workers))
         total_synth_ms = 0.0
@@ -764,7 +822,7 @@ def render_audio_bundle(
             total_stem_flac_ms += float(bo.get("stem_flac_ms", 0.0))
             total_mix_dsp_ms += float(bo.get("mix_dsp_ms", 0.0))
             total_mix_flac_ms += float(bo.get("mix_flac_ms", 0.0))
-            selected_roles, song_sf, song_gains, jitter, song_detune, song_eq_tilt, song_pcd = per_song_meta[ordinal]
+            selected_roles, song_sf, song_gains, jitter, song_detune, song_eq_tilt, song_pcd, song_nf_db, song_nf_type = per_song_meta[ordinal]
             payload = {
                 "render_seed": derive_seed(seed, "audio-render", ordinal),
                 "selected_roles": list(selected_roles),
@@ -782,6 +840,8 @@ def render_audio_bundle(
                 "production_fx_applied": production_fx,
                 "eq_tilt_db_applied": song_eq_tilt,
                 "power_chord_distortion_applied": song_pcd,
+                "noise_floor_db_applied": song_nf_db,
+                "noise_floor_type": song_nf_type,
             }
             if bo["mix_flac"] is not None:
                 payload["mix"] = bo["mix_flac"]
@@ -870,6 +930,7 @@ def _mix_song_from_stems(
     detune_cents: float = 0.0,
     production_fx: bool = False,
     power_chord_distortion: bool = False,
+    noise_floor: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     song_dir.mkdir(parents=True, exist_ok=True)
     selected_tracks = [
@@ -897,6 +958,11 @@ def _mix_song_from_stems(
     song_profile["role_gains_db"] = song_gains
     song_detune = sample_detune_for_ordinal(seed, ordinal, detune_cents) if detune_cents > 0.0 else 0.0
     song_eq_tilt = sample_eq_tilt_for_ordinal(seed, ordinal) if production_fx else 0.0
+    if noise_floor:
+        song_nf_db, song_nf_type = sample_noise_floor_for_ordinal(seed, ordinal)
+        song_nf_seed = derive_seed(seed, "noise-floor", ordinal)
+    else:
+        song_nf_db, song_nf_type, song_nf_seed = None, None, 0
 
     mix_path = song_dir / "mix.flac"
     mix_kwargs: dict[str, Any] = {}
@@ -909,6 +975,10 @@ def _mix_song_from_stems(
         mix_kwargs["eq_tilt_db"] = song_eq_tilt
     if power_chord_distortion:
         mix_kwargs["power_chord_distortion"] = True
+    if noise_floor and song_nf_db is not None:
+        mix_kwargs["noise_floor_db"] = song_nf_db
+        mix_kwargs["noise_floor_type"] = song_nf_type
+        mix_kwargs["noise_seed"] = song_nf_seed
     _mix_flac(ffmpeg, mix_inputs, mix_path, song_profile, **mix_kwargs)
     stem_records = {
         track: _file_record(Path(stem_paths[track]))
@@ -937,6 +1007,8 @@ def _mix_song_from_stems(
         "production_fx_applied": production_fx,
         "eq_tilt_db_applied": song_eq_tilt,
         "power_chord_distortion_applied": power_chord_distortion,
+        "noise_floor_db_applied": song_nf_db,
+        "noise_floor_type": song_nf_type,
     }
 
 
@@ -959,6 +1031,7 @@ def mix_audio_bundle_from_stems(
     detune_cents: float = 0.0,
     production_fx: bool = False,
     power_chord_distortion: bool = False,
+    noise_floor: bool = False,
 ) -> dict[str, Any]:
     """Mix pre-rendered role stems into full condition mixes."""
     if isinstance(seed, bool) or not isinstance(seed, int):
@@ -1016,6 +1089,7 @@ def mix_audio_bundle_from_stems(
             detune_cents,
             production_fx,
             song_pcd,
+            noise_floor,
         ))
 
     total = len(records)
@@ -1048,6 +1122,7 @@ def mix_audio_bundle_from_stems(
             _detune_cents,
             _production_fx,
             song_pcd,
+            _noise_floor,
         ) in song_args:
             selected_tracks = [ROLE_TO_TRACK[role] for role in selected_roles]
             missing = [
@@ -1075,6 +1150,11 @@ def mix_audio_bundle_from_stems(
                     song_gains[role] = float(song_gains[role]) + delta
             song_detune = sample_detune_for_ordinal(seed, ordinal, detune_cents) if detune_cents > 0.0 else 0.0
             song_eq_tilt = sample_eq_tilt_for_ordinal(seed, ordinal) if production_fx else 0.0
+            if noise_floor:
+                song_nf_db, song_nf_type = sample_noise_floor_for_ordinal(seed, ordinal)
+                song_nf_seed = derive_seed(seed, "noise-floor", ordinal)
+            else:
+                song_nf_db, song_nf_type, song_nf_seed = None, None, 0
             native_jobs.append({
                 "ordinal": ordinal,
                 "track_paths": track_paths,
@@ -1091,9 +1171,12 @@ def mix_audio_bundle_from_stems(
                     "production_fx": bool(production_fx),
                     "eq_tilt_db": float(song_eq_tilt),
                     "power_chord_distortion": bool(song_pcd),
+                    "noise_floor_db": float(song_nf_db) if song_nf_db is not None else -120.0,
+                    "noise_floor_type": str(song_nf_type or ""),
+                    "noise_seed": int(song_nf_seed),
                 },
             })
-            per_song_meta[ordinal] = (selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd)
+            per_song_meta[ordinal] = (selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd, song_nf_db, song_nf_type)
 
     if can_use_native_mix:
         batch_outs = pcg_native.mix_stems_batch(native_jobs, max(1, workers))
@@ -1105,7 +1188,7 @@ def mix_audio_bundle_from_stems(
             total_decode_ms += float(bo.get("decode_ms", 0.0))
             total_dsp_ms += float(bo.get("dsp_ms", 0.0))
             total_flac_ms += float(bo.get("flac_ms", 0.0))
-            selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd = per_song_meta[ordinal]
+            selected_roles, song_gains, jitter, song_detune, song_eq_tilt, song_pcd, song_nf_db, song_nf_type = per_song_meta[ordinal]
             audio_records[str(ordinal)] = {
                 "render_seed": derive_seed(seed, "audio-render", ordinal),
                 "selected_roles": list(selected_roles),
@@ -1129,6 +1212,8 @@ def mix_audio_bundle_from_stems(
                 "production_fx_applied": production_fx,
                 "eq_tilt_db_applied": song_eq_tilt,
                 "power_chord_distortion_applied": song_pcd,
+                "noise_floor_db_applied": song_nf_db,
+                "noise_floor_type": song_nf_type,
             }
         native_timing_ms = {
             "decode_ms": total_decode_ms,

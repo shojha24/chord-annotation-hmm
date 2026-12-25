@@ -41,7 +41,10 @@ NB_MODULE(pcg_native, m) {
            double detune_cents,
            bool production_fx,
            double eq_tilt_db,
-           bool power_chord_distortion) {
+           bool power_chord_distortion,
+           double noise_floor_db,
+           const std::string& noise_floor_type,
+           uint64_t noise_seed) {
             MixConfig cfg;
             cfg.sample_rate_hz = sample_rate_hz;
             cfg.bit_depth = bit_depth;
@@ -54,6 +57,9 @@ NB_MODULE(pcg_native, m) {
             cfg.production_fx = production_fx;
             cfg.eq_tilt_db = eq_tilt_db;
             cfg.power_chord_distortion = power_chord_distortion;
+            cfg.noise_floor_db = noise_floor_db;
+            cfg.noise_floor_type = noise_floor_type;
+            cfg.noise_seed = noise_seed;
             FlacResult res;
             {
                 nb::gil_scoped_release release;
@@ -76,7 +82,10 @@ NB_MODULE(pcg_native, m) {
         nb::arg("detune_cents") = 0.0,
         nb::arg("production_fx") = false,
         nb::arg("eq_tilt_db") = 0.0,
-        nb::arg("power_chord_distortion") = false
+        nb::arg("power_chord_distortion") = false,
+        nb::arg("noise_floor_db") = -120.0,
+        nb::arg("noise_floor_type") = "",
+        nb::arg("noise_seed") = 0
     );
 
     m.def("mix_stems_batch",
@@ -103,6 +112,15 @@ NB_MODULE(pcg_native, m) {
                 j.mix_config.production_fx = nb::cast<bool>(mc["production_fx"]);
                 j.mix_config.eq_tilt_db = nb::cast<double>(mc["eq_tilt_db"]);
                 j.mix_config.power_chord_distortion = nb::cast<bool>(mc["power_chord_distortion"]);
+                if (mc.contains("noise_floor_db") && !mc["noise_floor_db"].is_none()) {
+                    j.mix_config.noise_floor_db = nb::cast<double>(mc["noise_floor_db"]);
+                }
+                if (mc.contains("noise_floor_type") && !mc["noise_floor_type"].is_none()) {
+                    j.mix_config.noise_floor_type = nb::cast<std::string>(mc["noise_floor_type"]);
+                }
+                if (mc.contains("noise_seed") && !mc["noise_seed"].is_none()) {
+                    j.mix_config.noise_seed = nb::cast<uint64_t>(mc["noise_seed"]);
+                }
 
                 jobs.push_back(std::move(j));
             }
@@ -184,6 +202,15 @@ NB_MODULE(pcg_native, m) {
                 j.mix_config.production_fx = nb::cast<bool>(mc["production_fx"]);
                 j.mix_config.eq_tilt_db = nb::cast<double>(mc["eq_tilt_db"]);
                 j.mix_config.power_chord_distortion = nb::cast<bool>(mc["power_chord_distortion"]);
+                if (mc.contains("noise_floor_db") && !mc["noise_floor_db"].is_none()) {
+                    j.mix_config.noise_floor_db = nb::cast<double>(mc["noise_floor_db"]);
+                }
+                if (mc.contains("noise_floor_type") && !mc["noise_floor_type"].is_none()) {
+                    j.mix_config.noise_floor_type = nb::cast<std::string>(mc["noise_floor_type"]);
+                }
+                if (mc.contains("noise_seed") && !mc["noise_seed"].is_none()) {
+                    j.mix_config.noise_seed = nb::cast<uint64_t>(mc["noise_seed"]);
+                }
 
                 jobs.push_back(std::move(j));
             }

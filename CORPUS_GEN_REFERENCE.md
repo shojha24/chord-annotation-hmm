@@ -83,6 +83,11 @@ python3 target_corpus_gen.py \
 
 - Renders V0 chords/arpeggios, V1 bass, V2 melody, V9 percussion.
 - 30% arpeggios / 70% pads; melody and percussion included in canonical master.
+- **Bass-Absent Arrangements (`--bass-percent 85`, Spec 20 §3.2)**:
+  - 15% of songs are rendered without a dedicated `V1` bass track (`bass_module_active=False`), preferentially on acoustic piano/guitar arrangements.
+  - Automatically enforces root retention (`voicing/rootless.py`), lowest-voice bass anchoring in `V0` (`min(V0.midi) % 12 == expected_bass_pc`), and beat-1 bass attacks in arpeggio mode.
+- **Metrically Grounded Bass Fidelity & Articulation (Spec 20 §§2–3)**:
+  - Chord-quality-aware walking bass intervals (`minor`/`dim`/`sus4`/`sus2`/`aug`), downbeat velocity accent with weak-beat attenuation, rhythmic root/octave pulses with legato/staccato gate-length diversity, and brief beat-4 pickups instead of 50/50 half-note 5th splits.
 - **Extended Bass Tessitura & Patch Prioritization (Spec 18 §3)**:
   - Explores E1 (MIDI 28) to G3 (MIDI 55) with 20% octave jitter to high walking/slap registers.
   - Prioritizes GM 33 (*electric-bass-finger*), GM 34 (*electric-bass-pick*), GM 32 (*acoustic-bass*), and GM 35 (*fretless-bass*), while deprecating plain synth/slap rompler patches.
@@ -104,6 +109,7 @@ python3 render.py \
   --mode mixed \
   --arpeggio-percent 30 \
   --pad-percent 70 \
+  --bass-percent 85 \
   --percussion-percent 100 \
   --melody-condition naturalistic \
   --melody-percent 100 \
@@ -125,8 +131,10 @@ python3 render.py \
   - **Bass Amp Drive & Cabinet Saturation**: FFmpeg filter on `V1` applies soft cubic saturation (`aeval='val(0)-0.05*val(0)^3'`), 120 Hz low-shelf warmth (`lowshelf=f=120:g=2.0`), and 3500 Hz low-pass filter (`lowpass=f=3500`) to remove harsh GM click noise.
   - **Stem Level Rebalancing**: `V0: 0.0 dB`, `V1: 1.0 dB` (down from +3.0 dB), `V2: -1.0 dB`, `V9: -1.5 dB` (up from -6.0 dB for realistic kick-bass masking).
   - **Stereo Spatialization**: `V1` and `V2` anchored dead-center; `V0` and `V9` receive subtle $\pm 20\%$ stereo panning in stereo profiles.
-- **Studio Production FX (`--production-fx`, default True)**:
-  - **Dynamic Bus Compression (`compand`)**: Moderate attack (20ms) and decay (150ms) for consistent RMS density.
+- **Studio Production FX (`--production-fx`, default True) & Room/Tape Noise Floor (`--noise-floor`, default True, Spec 20 §4)**:
+  - **Mid-Band Body / Presence Glue & Sub-Trim**: `-3.5 dB` low-shelf at `140 Hz`, `+3.5 dB` peaking bell at `600 Hz` (`Q = 0.65`), and `+3.0 dB` high-shelf at `1800 Hz` (aligning Bass, Mid Octaves 3–5, High, and `Bass - Mid` CQT tilt with real 1,217 recordings).
+  - **Commercial Bus Compression (`compand`)**: Fast `10 ms` attack / `120 ms` release with `3:1` compression above `-24 dB` (`-80/-80|-36/-26|-24/-16|-12/-12|0/-8`) for realistic commercial RMS density.
+  - **Per-Song Room/Tape Noise Floor (`--noise-floor`)**: Deterministic post-loudnorm, pre-limiter `150 Hz` high-passed pink (60%) or `150–6500 Hz` band-limited tape (40%) ambient floor at `-44` to `-34 dBFS` RMS, eliminating digital-zero silence during percussion-less `N` segments without inflating bass CQT.
   - **Analog Tape Saturation (`aeval`)**: Soft polynomial overdrive saturation (`val(0)-0.1*val(0)^3|val(1)-0.1*val(1)^3`) emulating vintage console tape harmonics.
   - **Spectral EQ Tilt Jitter**: Randomized high/low-shelf tilt ($\pm 1.5$ to $3.0\text{ dB}$ around 1.5 kHz) preventing Conformer over-indexing.
   - **True Peak Limiting & Loudness Normalization**: Mastered to $-18\text{ LUFS}$ with $-1.0\text{ dBTP}$ ceiling.
@@ -158,7 +166,8 @@ python3 tools/project_condition_corpus.py \
   --reverb \
   --detune-cents 25.0 \
   --production-fx \
-  --power-chord-distortion
+  --power-chord-distortion \
+  --noise-floor
 ```
 
 ### Step 4: Extract CQT Features & Pretrain ChordFormer
